@@ -9,11 +9,25 @@ import type {
   EshuUnticketedExposure,
 } from "../../eshu-client";
 
+export interface CodeLocationRef {
+  relative_path: string;
+  line?: number;
+  commit_sha?: string;
+  url?: string;
+}
+
+export type EnrichedSupplyChainFinding = EshuSupplyChainFinding & {
+  is_new?: boolean;
+  codeowners?: string[];
+  code_location?: CodeLocationRef;
+};
+
 export interface HydratedCloudResourceRef {
   resource_id: string;
   resource_arn?: string;
   display_name?: string;
   owning_repo?: string;
+  codeowners?: string[];
 }
 
 export interface NewCloudCveGroup {
@@ -30,6 +44,7 @@ export interface NewCloudCveGroup {
   console_url?: string;
   toxic_hosts_count: number;
   code_repos: string[];
+  repo_codeowners?: Record<string, string[]>;
   known_exploited: boolean;
 }
 
@@ -50,7 +65,7 @@ export interface DailyVulnerabilityDigest {
     collectors_degraded: number;
   } | null;
   new_cloud_cves: NewCloudCveGroup[];
-  kev_code_findings: Array<EshuSupplyChainFinding & { is_new?: boolean }>;
+  kev_code_findings: EnrichedSupplyChainFinding[];
   new_kev_code_count: number;
   suppressed_seen_kev_count?: number;
   excluded_repo_findings_count?: number;
@@ -91,8 +106,8 @@ export interface SecurityWatchResult {
   source: "eshu-http" | "eshu-mcp" | "mixed" | "none";
   total_new_exposures: number;
   new_cloud_cves: NewCloudCveGroup[];
-  new_kev_code_findings: EshuSupplyChainFinding[];
-  new_reachable_critical_findings: EshuSupplyChainFinding[];
+  new_kev_code_findings: EnrichedSupplyChainFinding[];
+  new_reachable_critical_findings: EnrichedSupplyChainFinding[];
   suppressed_seen_cloud_count: number;
   suppressed_seen_code_count: number;
   excluded_repo_findings_count: number;

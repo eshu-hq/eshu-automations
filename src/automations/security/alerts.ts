@@ -9,9 +9,13 @@ import {
   EshuClient,
   type EshuCloudSecurityFinding,
   type EshuCveCorrelation,
+  type EshuFileContentSearchHit,
+  type EshuResolvedResourceOwner,
 } from "../../eshu-client";
 import type {
+  CodeLocationRef,
   DailyVulnerabilityDigest,
+  EnrichedSupplyChainFinding,
   FilterFeedResult,
   HydratedCloudResourceRef,
   MatchedBulletin,
@@ -165,6 +169,93 @@ function groupRecentCloudCves(
     });
 }
 
+function extractCodeowners(item: EshuResolvedResourceOwner): string[] {
+  const owners = new Set<string>();
+  for (const o of item.default_codeowners ?? []) {
+    const trimmed = o.trim();
+    if (trimmed) owners.add(trimmed);
+  }
+  const eff = item.effective_owner?.owner_ref?.trim();
+  if (eff && owners.size === 0) owners.add(eff);
+  return Array.from(owners);
+}
+
+function extractOwningRepo(item: EshuResolvedResourceOwner): string | undefined {
+  const candidates = [
+    item.repo_slug,
+    item.repository?.repo_slug,
+    item.repository_name,
+    item.repository?.name,
+  ];
+  for (const c of candidates) {
+    const trimmed = c?.trim();
+    if (trimmed) return trimmed;
+  }
+  return undefined;
+}
+
+const MANIFEST_BASENAME_RE =
+  /^(package\.json|composer\.json|go\.mod|pom\.xml|build\.gradle(\.kts)?|pyproject\.toml|requirements.*\.txt|pipfile|gemfile|cargo\.toml|dockerfile(\..+)?)$/i;
+const LOCKFILE_BASENAME_RE =
+  /^(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|composer\.lock|go\.sum|cargo\.lock|poetry\.lock|gemfile\.lock|pipfile\.lock)$/i;
+
+function scoreCodeSearchHit(hit: EshuFileContentSearchHit): number {
+  const rel = (hit.relative_path ?? "").trim();
+  if (!rel) return -1;
+  const base = rel.slice(rel.lastIndexOf("/") + 1);
+  let score = 10;
+  if (MANIFEST_BASENAME_RE.test(base) || base.toLowerCase().endsWith(".csproj")) {
+    score = 30;
+  } else if (LOCKFILE_BASENAME_RE.test(base)) {
+    score = 20;
+  }
+  if (typeof hit.match_line === "number" && hit.match_line > 0) {
+    score += 5;
+  }
+  return score;
+}
+
+function pickBestCodeHit(hits: EshuFileContentSearchHit[]): EshuFileContentSearchHit | undefined {
+  let best: EshuFileContentSearchHit | undefined;
+  let bestScore = -1;
+  for (const hit of hits) {
+    const score = scoreCodeSearchHit(hit);
+    if (score > bestScore) {
+      bestScore = score;
+      best = hit;
+    }
+  }
+  return best;
+}
+
+export function buildGitHubFileUrl(
+  repoName: string | undefined,
+  relativePath: string,
+  githubOrg?: string,
+  commitSha?: string,
+  line?: number,
+): string | undefined {
+  const rawRepo = (repoName ?? "").trim();
+  const rel = relativePath.trim().replace(/^\/+/, "");
+  if (!rawRepo || !rel) return undefined;
+  const fullSlug = rawRepo.includes("/")
+    ? rawRepo
+    : githubOrg?.trim()
+      ? `${githubOrg.trim()}/${rawRepo}`
+      : "";
+  if (!fullSlug) return undefined;
+  const slugParts = fullSlug.split("/").map((p) => encodeURIComponent(p));
+  const ref = commitSha && /^[0-9a-f]{7,40}$/i.test(commitSha.trim()) ? commitSha.trim() : "HEAD";
+  const encodedPath = rel
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+  if (!encodedPath) return undefined;
+  const lineAnchor = typeof line === "number" && Number.isInteger(line) && line > 0 ? `#L${line}` : "";
+  return `https://github.com/${slugParts.join("/")}/blob/${ref}/${encodedPath}${lineAnchor}`;
+}
+
 async function hydrateCloudResourceMetadata(
   client: EshuClient,
   groups: NewCloudCveGroup[],
@@ -172,13 +263,19 @@ async function hydrateCloudResourceMetadata(
 ): Promise<void> {
   const selectors: string[] = [];
   const seen = new Set<string>();
+  const addSelector = (sel?: string) => {
+    const trimmed = sel?.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      selectors.push(trimmed);
+    }
+  };
   for (const g of groups.slice(0, 10)) {
     for (const r of g.resources.slice(0, 5)) {
-      const sel = r.resource_arn ?? r.resource_id;
-      if (sel && !seen.has(sel)) {
-        seen.add(sel);
-        selectors.push(sel);
-      }
+      addSelector(r.resource_arn ?? r.resource_id);
+    }
+    for (const repo of g.code_repos.slice(0, 5)) {
+      addSelector(repo);
     }
   }
   if (selectors.length === 0) return;
@@ -187,17 +284,19 @@ async function hydrateCloudResourceMetadata(
     const res = await client.resolveResourceOwners(selectors.slice(0, 100));
     const bySelector = new Map<
       string,
-      { displayName?: string; owningRepo?: string }
+      { displayName?: string; owningRepo?: string; codeowners: string[] }
     >();
     for (const item of res.data.results ?? []) {
       const rawName = item.resource?.name?.trim();
       const rawId = item.resource?.resource_id?.trim();
       const displayName = rawName && rawName !== rawId ? rawName : undefined;
-      const owningRepo = item.repository?.repo_slug ?? item.repository?.name;
-      if (displayName || owningRepo) {
-        if (item.selector) bySelector.set(item.selector, { displayName, owningRepo });
-        if (item.resource?.arn) bySelector.set(item.resource.arn, { displayName, owningRepo });
-        if (rawId) bySelector.set(rawId, { displayName, owningRepo });
+      const owningRepo = extractOwningRepo(item);
+      const codeowners = extractCodeowners(item);
+      if (displayName || owningRepo || codeowners.length > 0) {
+        const entry = { displayName, owningRepo, codeowners };
+        if (item.selector) bySelector.set(item.selector, entry);
+        if (item.resource?.arn) bySelector.set(item.resource.arn, entry);
+        if (rawId) bySelector.set(rawId, entry);
       }
     }
 
@@ -208,12 +307,137 @@ async function hydrateCloudResourceMetadata(
           bySelector.get(r.resource_id);
         if (hit?.displayName) r.display_name = hit.displayName;
         if (hit?.owningRepo) r.owning_repo = hit.owningRepo;
+        if (hit && hit.codeowners.length > 0) r.codeowners = hit.codeowners;
+      }
+      if (g.code_repos.length > 0) {
+        const repoOwners: Record<string, string[]> = {};
+        for (const repo of g.code_repos) {
+          const hit = bySelector.get(repo);
+          if (hit && hit.codeowners.length > 0) {
+            repoOwners[repo] = hit.codeowners;
+          }
+        }
+        if (Object.keys(repoOwners).length > 0) {
+          g.repo_codeowners = repoOwners;
+        }
       }
     }
   } catch (err) {
     warnings.push(
       `resource name hydration unavailable: ${err instanceof Error ? err.message : String(err)}`,
     );
+  }
+}
+
+async function enrichCodeFindingsWithOwnershipAndLocations(
+  client: EshuClient,
+  findings: EnrichedSupplyChainFinding[],
+  githubOrg: string | undefined,
+  warnings: string[],
+  maxLocationLookups = 12,
+): Promise<void> {
+  if (findings.length === 0) return;
+
+  // 1. Batch-resolve CODEOWNERS for all unique affected repositories in one call.
+  const repoSelectors: string[] = [];
+  const seenRepos = new Set<string>();
+  for (const f of findings) {
+    const sel = (f.repository_name ?? f.repository_id ?? "").trim();
+    if (sel && !seenRepos.has(sel)) {
+      seenRepos.add(sel);
+      repoSelectors.push(sel);
+    }
+  }
+
+  if (repoSelectors.length > 0) {
+    try {
+      const res = await client.resolveResourceOwners(repoSelectors.slice(0, 100));
+      const ownersByKey = new Map<string, string[]>();
+      for (const item of res.data.results ?? []) {
+        const owners = extractCodeowners(item);
+        if (owners.length === 0) continue;
+        for (const key of [
+          item.selector,
+          item.repo_slug,
+          item.repository_id,
+          item.repository_name,
+          item.repository?.repo_slug,
+          item.repository?.id,
+          item.repository?.name,
+        ]) {
+          const trimmed = key?.trim();
+          if (trimmed) ownersByKey.set(trimmed, owners);
+        }
+      }
+      for (const f of findings) {
+        const owners =
+          (f.repository_name ? ownersByKey.get(f.repository_name.trim()) : undefined) ??
+          (f.repository_id ? ownersByKey.get(f.repository_id.trim()) : undefined);
+        if (owners && owners.length > 0) {
+          f.codeowners = owners;
+        }
+      }
+    } catch (err) {
+      warnings.push(
+        `CODEOWNERS lookup unavailable: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  // 2. Pinpoint exact file + line + commit SHA for top displayed findings.
+  const lookupPairs: Array<{ key: string; repoSelector: string; repoName?: string; pattern: string }> =
+    [];
+  const seenPairs = new Set<string>();
+  for (const f of findings) {
+    if (lookupPairs.length >= maxLocationLookups) break;
+    const repoSelector = (f.repository_id ?? f.repository_name ?? "").trim();
+    const pkg = (f.package_name ?? "").trim();
+    if (!repoSelector || !pkg) continue;
+    const key = `${repoSelector}\0${pkg}`;
+    if (seenPairs.has(key)) continue;
+    seenPairs.add(key);
+    lookupPairs.push({ key, repoSelector, repoName: f.repository_name, pattern: pkg });
+  }
+
+  if (lookupPairs.length === 0) return;
+
+  const searchResults = await Promise.allSettled(
+    lookupPairs.map((p) =>
+      client.searchFileContent({ repoId: p.repoSelector, pattern: p.pattern, limit: 5 }),
+    ),
+  );
+  const locationByKey = new Map<string, CodeLocationRef>();
+  for (let i = 0; i < lookupPairs.length; i++) {
+    const r = searchResults[i];
+    if (r.status !== "fulfilled") continue;
+    const best = pickBestCodeHit(r.value.data.results ?? []);
+    if (!best?.relative_path) continue;
+    const line =
+      typeof best.match_line === "number" && best.match_line > 0 ? best.match_line : undefined;
+    const commitSha = best.commit_sha?.trim() || undefined;
+    const url = buildGitHubFileUrl(
+      lookupPairs[i].repoName ?? lookupPairs[i].repoSelector,
+      best.relative_path,
+      githubOrg,
+      commitSha,
+      line,
+    );
+    locationByKey.set(lookupPairs[i].key, {
+      relative_path: best.relative_path,
+      line,
+      commit_sha: commitSha,
+      url,
+    });
+  }
+
+  for (const f of findings) {
+    const repoSelector = (f.repository_id ?? f.repository_name ?? "").trim();
+    const pkg = (f.package_name ?? "").trim();
+    if (!repoSelector || !pkg) continue;
+    const loc = locationByKey.get(`${repoSelector}\0${pkg}`);
+    if (loc) {
+      f.code_location = loc;
+    }
   }
 }
 
@@ -379,6 +603,15 @@ export async function buildDailyVulnerabilityDigest(
       suppressedSeenKevCount = kept.length - kevCodeFindings.length;
     } else {
       kevCodeFindings = kept;
+    }
+    if (opts.hydrateResourceNames !== false && kevCodeFindings.length > 0) {
+      await enrichCodeFindingsWithOwnershipAndLocations(
+        client,
+        kevCodeFindings,
+        opts.config?.githubOrg,
+        warnings,
+        8,
+      );
     }
   } else {
     warnings.push(
@@ -936,6 +1169,19 @@ export async function watchNewExposures(
         `reachable critical code findings unavailable: ${reachableRes.reason instanceof Error ? reachableRes.reason.message : String(reachableRes.reason)}`,
       );
     }
+  }
+
+  if (
+    opts.hydrateResourceNames !== false &&
+    (newKevCodeFindings.length > 0 || newReachableCriticalFindings.length > 0)
+  ) {
+    await enrichCodeFindingsWithOwnershipAndLocations(
+      client,
+      [...newKevCodeFindings.slice(0, 8), ...newReachableCriticalFindings.slice(0, 8)],
+      opts.config?.githubOrg,
+      warnings,
+      16,
+    );
   }
 
   const source: SecurityWatchResult["source"] =
