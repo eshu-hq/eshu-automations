@@ -7,6 +7,7 @@ import type {
   FilterFeedResult,
   HydratedCloudResourceRef,
   MatchedBulletin,
+  SecurityWatchResult,
 } from "../automations/security/types";
 import type { EshuCveCorrelation } from "../eshu-client";
 
@@ -536,6 +537,172 @@ export function formatCveCorrelationSlack(
   return {
     text: `${corr.cve_id}: ${hitCount > 0 ? `${s.code_repos_count} repos, ${s.cloud_findings_count} cloud findings, ${s.toxic_hosts_count} toxic hosts` : "no observed impact"}`,
     attachments: [{ color, blocks: blocks.slice(0, MAX_BLOCKS) }],
+  };
+}
+
+export function formatSecurityWatchSlack(
+  watch: SecurityWatchResult,
+  config: AutomationConfig = { accountNames: {} },
+): SlackMessagePayload | null {
+  if (watch.total_new_exposures === 0) return null;
+
+  const titleSuffix = config.orgLabel ? ` (${config.orgLabel})` : "";
+  const hasHighUrgency =
+    watch.new_kev_code_findings.length > 0 ||
+    watch.new_reachable_critical_findings.length > 0 ||
+    watch.new_cloud_cves.some((g) => g.known_exploited || g.toxic_hosts_count > 0);
+  const sidebarColor = hasHighUrgency ? COLOR_CRITICAL : COLOR_WARNING;
+
+  const blocks: SlackBlock[] = [
+    {
+      type: "header",
+      text: {
+        type: "plain_text",
+        text: `New Security Exposures${titleSuffix}`,
+        emoji: true,
+      },
+    },
+    {
+      type: "section",
+      fields: [
+        {
+          type: "mrkdwn",
+          text: `*New Cloud CVEs (${watch.window_hours}h)*\n${watch.new_cloud_cves.length} unique CVE(s)`,
+        },
+        {
+          type: "mrkdwn",
+          text: `*New CISA KEV (Code)*\n${watch.new_kev_code_findings.length} finding(s)`,
+        },
+        {
+          type: "mrkdwn",
+          text: `*New Reachable Critical (Code)*\n${watch.new_reachable_critical_findings.length} finding(s)`,
+        },
+      ],
+    },
+  ];
+
+  if (watch.new_cloud_cves.length > 0) {
+    blocks.push({ type: "divider" });
+    const lines = watch.new_cloud_cves.slice(0, 6).map((g) => {
+      const badges: string[] = [];
+      if (g.known_exploited) badges.push("KEV");
+      if (g.toxic_hosts_count > 0) badges.push(`TOXIC:${g.toxic_hosts_count}`);
+      if (g.exploit_available) badges.push("EXPLOIT");
+      if (g.fix_available) badges.push("FIX");
+      const badgeStr = badges.length > 0 ? ` \`${badges.join(" · ")}\`` : "";
+      const cveLink = g.console_url
+        ? `<${g.console_url}|*${escapeMrkdwn(g.cve_id)}*>`
+        : `*${escapeMrkdwn(g.cve_id)}*`;
+      const cleanTitle = stripDuplicateCvePrefix(g.title, g.cve_id);
+      const acctStr = formatAccountList(g.accounts, config.accountNames);
+      const resList = g.resources.slice(0, 2).map(formatHydratedResource).join(", ");
+      const resMore = g.resources.length > 2 ? ` +${g.resources.length - 2}` : "";
+      const repoStr =
+        g.code_repos.length > 0
+          ? `\n    ↳ Code: ${g.code_repos
+              .slice(0, 3)
+              .map((r) => formatRepoLink(r, config.githubOrg))
+              .join(", ")}`
+          : "";
+      return `• ${cveLink}${badgeStr} — ${escapeMrkdwn(cleanTitle)}\n    _${acctStr} · ${g.finding_count} finding(s) ·_ ${resList}${resMore}${repoStr}`;
+    });
+    blocks.push({
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: joinBoundedLines(
+          `*New Cloud Runtime Exposures (last ${watch.window_hours}h)*`,
+          lines,
+          watch.new_cloud_cves.length,
+        ),
+      },
+    });
+  }
+
+  if (watch.new_kev_code_findings.length > 0) {
+    blocks.push({ type: "divider" });
+    const lines = watch.new_kev_code_findings.slice(0, 8).map((f) => {
+      const cve = escapeMrkdwn(f.cve_id ?? f.advisory_id ?? "UNKNOWN");
+      const repoLink = formatRepoLink(f.repository_name ?? f.repository_id, config.githubOrg);
+      const pkg = escapeMrkdwn(
+        `${f.ecosystem ? `${f.ecosystem}:` : ""}${f.package_name ?? f.package_id ?? "pkg"}@${f.observed_version ?? "?"}`,
+      );
+      const fix = f.fixed_version ? ` → \`${escapeMrkdwn(f.fixed_version)}\`` : " _(no fix)_";
+      const cvss = typeof f.cvss_score === "number" ? `CVSS ${f.cvss_score}` : "";
+      const k8s =
+        f.kubernetes_runtime_workload_refs && f.kubernetes_runtime_workload_refs.length > 0
+          ? ` · *K8s:* \`${f.kubernetes_runtime_workload_refs
+              .slice(0, 2)
+              .map((w) => `${w.cluster_id ?? "?"}/${w.namespace ?? "?"}/${w.name ?? w.workload_uid}`)
+              .join("`, `")}\``
+          : "";
+      return `• *${cve}* \`KEV\` (${cvss}${formatPct(f.epss_probability)}) — ${repoLink} · \`${pkg}\`${fix}${k8s}`;
+    });
+    blocks.push({
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: joinBoundedLines(
+          `*New CISA KEV Code Exposures*`,
+          lines,
+          watch.new_kev_code_findings.length,
+        ),
+      },
+    });
+  }
+
+  if (watch.new_reachable_critical_findings.length > 0) {
+    blocks.push({ type: "divider" });
+    const lines = watch.new_reachable_critical_findings.slice(0, 8).map((f) => {
+      const cve = escapeMrkdwn(f.cve_id ?? f.advisory_id ?? "UNKNOWN");
+      const repoLink = formatRepoLink(f.repository_name ?? f.repository_id, config.githubOrg);
+      const pkg = escapeMrkdwn(
+        `${f.ecosystem ? `${f.ecosystem}:` : ""}${f.package_name ?? f.package_id ?? "pkg"}@${f.observed_version ?? "?"}`,
+      );
+      const fix = f.fixed_version ? ` → \`${escapeMrkdwn(f.fixed_version)}\`` : " _(no fix)_";
+      const cvss = typeof f.cvss_score === "number" ? `CVSS ${f.cvss_score}` : "";
+      const k8s =
+        f.kubernetes_runtime_workload_refs && f.kubernetes_runtime_workload_refs.length > 0
+          ? ` · *K8s:* \`${f.kubernetes_runtime_workload_refs
+              .slice(0, 2)
+              .map((w) => `${w.cluster_id ?? "?"}/${w.namespace ?? "?"}/${w.name ?? w.workload_uid}`)
+              .join("`, `")}\``
+          : "";
+      return `• *${cve}* \`REACHABLE\` (${cvss}${formatPct(f.epss_probability)}) — ${repoLink} · \`${pkg}\`${fix}${k8s}`;
+    });
+    blocks.push({
+      type: "section",
+      text: {
+        type: "mrkdwn",
+        text: joinBoundedLines(
+          `*New Reachable Critical Code Exposures*`,
+          lines,
+          watch.new_reachable_critical_findings.length,
+        ),
+      },
+    });
+  }
+
+  const totalSuppressed = watch.suppressed_seen_cloud_count + watch.suppressed_seen_code_count;
+  const footerParts = [
+    `Eshu-native watch (source: \`${watch.source}\`)`,
+    `${watch.generated_at.slice(0, 16).replace("T", " ")} UTC`,
+  ];
+  if (totalSuppressed > 0) {
+    footerParts.push(`${totalSuppressed} previously alerted exposure(s) suppressed`);
+  }
+  if (watch.warnings.length > 0) {
+    footerParts.push(`Warnings: ${watch.warnings.slice(0, 2).join("; ")}`);
+  }
+  blocks.push({
+    type: "context",
+    elements: [{ type: "mrkdwn", text: truncate(footerParts.join(" · "), 1000) }],
+  });
+
+  const summary = `New Security Exposures${titleSuffix}: ${watch.new_cloud_cves.length} new cloud CVE(s), ${watch.new_kev_code_findings.length} new KEV code finding(s), ${watch.new_reachable_critical_findings.length} new reachable critical code finding(s).`;
+  return {
+    text: summary,
+    attachments: [{ color: sidebarColor, blocks: blocks.slice(0, MAX_BLOCKS) }],
   };
 }
 

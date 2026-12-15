@@ -16,10 +16,8 @@ import type {
   HydratedCloudResourceRef,
   MatchedBulletin,
   NewCloudCveGroup,
+  SecurityWatchResult,
 } from "./types";
-
-export const DEFAULT_AWS_BULLETINS_RSS =
-  "https://aws.amazon.com/security/security-bulletins/rss/recent.rss";
 
 export function hasObservedImpact(corr: EshuCveCorrelation): boolean {
   const s = corr.summary;
@@ -480,7 +478,10 @@ export async function filterBulletinFeed(
     feedSource = opts.feedFile;
     rawFeed = fs.readFileSync(opts.feedFile, "utf8");
   } else {
-    feedSource = opts.feedUrl ?? DEFAULT_AWS_BULLETINS_RSS;
+    if (!opts.feedUrl?.trim()) {
+      throw new Error("filter-feed requires --feed-url <url> or --feed-file <path>");
+    }
+    feedSource = opts.feedUrl.trim();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -599,5 +600,384 @@ export async function filterBulletinFeed(
     dropped_irrelevant: droppedIrrelevant,
     matched,
     warnings,
+  };
+}
+
+export interface WatchExposuresOptions {
+  config?: AutomationConfig;
+  windowHours?: number;
+  accountId?: string;
+  accounts?: string[];
+  environment?: string;
+  excludeRepos?: string[];
+  excludeRepoPrefixes?: string[];
+  includeReachable?: boolean;
+  enrichTopCves?: number;
+  hydrateResourceNames?: boolean;
+  stateFile?: string;
+  now?: Date;
+}
+
+export interface WatchExposuresRun {
+  result: SecurityWatchResult;
+  pending_seen_ids: string[];
+}
+
+export function cloudExposureKey(
+  cveId: string,
+  accountId: string,
+  resourceOrFindingId: string,
+): string {
+  return `watch-cloud:${cveId.toUpperCase()}:${accountId}:${resourceOrFindingId}`;
+}
+
+export function codeExposureKey(findingId: string): string {
+  return `watch-code:${findingId}`;
+}
+
+export function commitWatchState(stateFilePath: string, pendingSeenIds: readonly string[]): void {
+  if (pendingSeenIds.length === 0) return;
+  const state = loadAlertState(stateFilePath);
+  for (const id of pendingSeenIds) {
+    state.seen_finding_ids.push(id);
+  }
+  saveAlertState(stateFilePath, state);
+}
+
+const WATCH_MAX_CLOUD_PAGES = 5;
+const WATCH_CLOUD_PAGE_SIZE = 200;
+const WATCH_MAX_CODE_PAGES = 5;
+const WATCH_CODE_PAGE_SIZE = 100;
+
+async function fetchPagedCloudFindings(
+  client: EshuClient,
+  accountId: string | undefined,
+  warnings: string[],
+): Promise<{ findings: EshuCloudSecurityFinding[]; sources: Array<"eshu-http" | "eshu-mcp"> }> {
+  const findings: EshuCloudSecurityFinding[] = [];
+  const sources: Array<"eshu-http" | "eshu-mcp"> = [];
+  let truncated = false;
+  for (let page = 0; page < WATCH_MAX_CLOUD_PAGES; page++) {
+    const res = await client.listSecurityFindings({
+      category: "vulnerability",
+      severity: "CRITICAL",
+      status: "ACTIVE",
+      accountId,
+      limit: WATCH_CLOUD_PAGE_SIZE,
+      offset: page * WATCH_CLOUD_PAGE_SIZE,
+    });
+    sources.push(res.source);
+    const batch = res.data.findings ?? [];
+    findings.push(...batch);
+    truncated = Boolean(res.data.truncated);
+    if (!truncated || batch.length === 0) break;
+  }
+  if (truncated) {
+    warnings.push(
+      `cloud security findings truncated after ${findings.length} row(s); coverage may be partial`,
+    );
+  }
+  return { findings, sources };
+}
+
+function extractSupplyChainCursor(nextCursor: unknown): string | undefined {
+  if (typeof nextCursor === "string" && nextCursor.trim()) return nextCursor.trim();
+  if (nextCursor && typeof nextCursor === "object") {
+    const rec = nextCursor as Record<string, unknown>;
+    if (typeof rec.after_finding_id === "string" && rec.after_finding_id.trim()) {
+      return rec.after_finding_id.trim();
+    }
+  }
+  return undefined;
+}
+
+async function fetchPagedSupplyChainFindings(
+  client: EshuClient,
+  baseOpts: Parameters<EshuClient["listSupplyChainImpactFindings"]>[0],
+  label: string,
+  warnings: string[],
+): Promise<{
+  findings: SecurityWatchResult["new_kev_code_findings"];
+  sources: Array<"eshu-http" | "eshu-mcp">;
+}> {
+  const findings: SecurityWatchResult["new_kev_code_findings"] = [];
+  const sources: Array<"eshu-http" | "eshu-mcp"> = [];
+  let cursor: string | undefined;
+  let truncated = false;
+  for (let page = 0; page < WATCH_MAX_CODE_PAGES; page++) {
+    const res = await client.listSupplyChainImpactFindings({
+      ...baseOpts,
+      limit: WATCH_CODE_PAGE_SIZE,
+      afterFindingId: cursor,
+    });
+    sources.push(res.source);
+    const batch = res.data.findings ?? [];
+    findings.push(...batch);
+    truncated = Boolean(res.data.truncated);
+    cursor = extractSupplyChainCursor(res.data.next_cursor);
+    if (!truncated || !cursor || batch.length === 0) break;
+  }
+  if (truncated) {
+    warnings.push(`${label} truncated after ${findings.length} row(s); coverage may be partial`);
+  }
+  return { findings, sources };
+}
+
+/**
+ * Eshu-native deduplicated exposure watcher (no external RSS feeds).
+ *
+ * Queries Eshu directly for newly seen Critical cloud CVEs, active CISA KEV
+ * supply-chain findings, and (optionally) active reachable Critical code
+ * findings. Filters out every exposure already recorded in `--state-file` so
+ * repeat runs never re-send the previous Slack alert.
+ *
+ * State persistence is intentionally deferred: callers should invoke
+ * `commitWatchState(stateFile, run.pending_seen_ids)` only after sink delivery
+ * succeeds (or immediately when seeding baseline state).
+ */
+export async function watchNewExposures(
+  client: EshuClient,
+  opts: WatchExposuresOptions = {},
+): Promise<WatchExposuresRun> {
+  const now = opts.now ?? new Date();
+  const windowHours = Math.max(1, Math.min(720, opts.windowHours ?? 24));
+  const cutoffMs = now.getTime() - windowHours * 3_600_000;
+  const enrichTopCves = Math.max(0, Math.min(10, opts.enrichTopCves ?? 5));
+  const includeReachable = opts.includeReachable !== false;
+  const accountNames = opts.config?.accountNames ?? {};
+
+  const state = loadAlertState(opts.stateFile);
+  const seenIds = new Set(state.seen_finding_ids);
+  const pendingSeenIds = new Set<string>();
+  const warnings: string[] = [];
+  const sources = new Set<"eshu-http" | "eshu-mcp">();
+
+  const resolvedAccounts = Array.from(
+    new Set(
+      [...(opts.accounts ?? []), ...(opts.accountId ? [opts.accountId] : [])]
+        .map((a) => resolveAccountId(a, accountNames))
+        .filter(Boolean),
+    ),
+  );
+  const accountSet = resolvedAccounts.length > 0 ? new Set(resolvedAccounts) : null;
+  const singleAccountId = resolvedAccounts.length === 1 ? resolvedAccounts[0] : undefined;
+
+  const excludeRepoSet = new Set(
+    (opts.excludeRepos ?? []).map((r) => r.trim().toLowerCase()).filter(Boolean),
+  );
+  const excludePrefixes = (opts.excludeRepoPrefixes ?? [])
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+
+  const [cloudRes, kevRes, reachableRes] = await Promise.allSettled([
+    fetchPagedCloudFindings(client, singleAccountId, warnings),
+    fetchPagedSupplyChainFindings(
+      client,
+      {
+        priorityBucket: "critical",
+        kev: true,
+        sort: "priority_score_desc",
+        detail: "summary",
+        environment: opts.environment,
+      },
+      "KEV code findings",
+      warnings,
+    ),
+    includeReachable
+      ? fetchPagedSupplyChainFindings(
+          client,
+          {
+            severity: "critical",
+            reachability: "reachable",
+            sort: "priority_score_desc",
+            detail: "summary",
+            environment: opts.environment,
+          },
+          "reachable critical code findings",
+          warnings,
+        )
+      : Promise.resolve(null),
+  ]);
+
+  let suppressedSeenCloud = 0;
+  let newCloudCves: NewCloudCveGroup[] = [];
+  if (cloudRes.status === "fulfilled") {
+    for (const s of cloudRes.value.sources) sources.add(s);
+    const filteredFindings: EshuCloudSecurityFinding[] = [];
+    for (const f of cloudRes.value.findings) {
+      if (!f.cve_id) continue;
+      if (accountSet && !accountSet.has(f.account_id)) continue;
+      const seenIso = f.first_seen_at ?? f.last_seen_at;
+      if (!seenIso) continue;
+      const seenMs = Date.parse(seenIso);
+      if (!Number.isFinite(seenMs) || seenMs < cutoffMs) continue;
+
+      const cve = f.cve_id.toUpperCase();
+      const rawResources = f.affected_resources ?? [];
+      if (rawResources.length > 0) {
+        const unseenResources = [];
+        for (const r of rawResources) {
+          const resId = r.resource_id ?? r.resource_arn ?? r.resource_uid;
+          if (!resId) continue;
+          const key = cloudExposureKey(cve, f.account_id, resId);
+          if (seenIds.has(key)) {
+            suppressedSeenCloud += 1;
+            continue;
+          }
+          pendingSeenIds.add(key);
+          unseenResources.push(r);
+        }
+        if (unseenResources.length > 0) {
+          filteredFindings.push({ ...f, affected_resources: unseenResources });
+        }
+      } else {
+        const key = cloudExposureKey(cve, f.account_id, f.finding_id);
+        if (seenIds.has(key)) {
+          suppressedSeenCloud += 1;
+          continue;
+        }
+        pendingSeenIds.add(key);
+        filteredFindings.push(f);
+      }
+    }
+
+    newCloudCves = groupRecentCloudCves(filteredFindings, cutoffMs);
+
+    const toEnrich = newCloudCves.slice(0, enrichTopCves);
+    const enrichResults = await Promise.allSettled(
+      toEnrich.map((g) => client.correlateCveEndToEnd(g.cve_id)),
+    );
+    for (let i = 0; i < toEnrich.length; i++) {
+      const r = enrichResults[i];
+      if (r.status === "fulfilled") {
+        const corr = r.value.data;
+        toEnrich[i].toxic_hosts_count = corr.summary.toxic_hosts_count;
+        toEnrich[i].known_exploited = Boolean(corr.vulnerability?.known_exploited);
+        toEnrich[i].code_repos = Array.from(
+          new Set(
+            corr.code_impact
+              .map((f) => f.repository_name)
+              .filter(
+                (name): name is string =>
+                  Boolean(name) && !isRepoExcluded(name, excludeRepoSet, excludePrefixes),
+              ),
+          ),
+        ).sort();
+      }
+    }
+
+    newCloudCves.sort((a, b) => {
+      if (a.known_exploited !== b.known_exploited) return a.known_exploited ? -1 : 1;
+      if (a.toxic_hosts_count !== b.toxic_hosts_count)
+        return b.toxic_hosts_count - a.toxic_hosts_count;
+      if (a.exploit_available !== b.exploit_available) return a.exploit_available ? -1 : 1;
+      if (a.finding_count !== b.finding_count) return b.finding_count - a.finding_count;
+      return b.first_seen_at.localeCompare(a.first_seen_at);
+    });
+
+    if (opts.hydrateResourceNames !== false && newCloudCves.length > 0) {
+      await hydrateCloudResourceMetadata(client, newCloudCves, warnings);
+    }
+  } else {
+    warnings.push(
+      `cloud findings unavailable: ${cloudRes.reason instanceof Error ? cloudRes.reason.message : String(cloudRes.reason)}`,
+    );
+  }
+
+  let suppressedSeenCode = 0;
+  let excludedRepoCount = 0;
+  const newKevCodeFindings: SecurityWatchResult["new_kev_code_findings"] = [];
+  const emittedCodeIds = new Set<string>();
+
+  if (kevRes.status === "fulfilled") {
+    for (const s of kevRes.value.sources) sources.add(s);
+    for (const f of kevRes.value.findings) {
+      if (isRepoExcluded(f.repository_name ?? f.repository_id, excludeRepoSet, excludePrefixes)) {
+        excludedRepoCount += 1;
+        continue;
+      }
+      const key = codeExposureKey(f.finding_id);
+      if (seenIds.has(key) || seenIds.has(f.finding_id)) {
+        suppressedSeenCode += 1;
+        emittedCodeIds.add(f.finding_id);
+        continue;
+      }
+      pendingSeenIds.add(key);
+      emittedCodeIds.add(f.finding_id);
+      newKevCodeFindings.push(f);
+    }
+  } else {
+    warnings.push(
+      `KEV code findings unavailable: ${kevRes.reason instanceof Error ? kevRes.reason.message : String(kevRes.reason)}`,
+    );
+  }
+
+  const newReachableCriticalFindings: SecurityWatchResult["new_reachable_critical_findings"] = [];
+  if (includeReachable) {
+    if (reachableRes.status === "fulfilled" && reachableRes.value !== null) {
+      for (const s of reachableRes.value.sources) sources.add(s);
+      for (const f of reachableRes.value.findings) {
+        if (emittedCodeIds.has(f.finding_id)) continue;
+        if (isRepoExcluded(f.repository_name ?? f.repository_id, excludeRepoSet, excludePrefixes)) {
+          excludedRepoCount += 1;
+          continue;
+        }
+        const key = codeExposureKey(f.finding_id);
+        if (seenIds.has(key) || seenIds.has(f.finding_id)) {
+          suppressedSeenCode += 1;
+          continue;
+        }
+        pendingSeenIds.add(key);
+        emittedCodeIds.add(f.finding_id);
+        newReachableCriticalFindings.push(f);
+      }
+    } else if (reachableRes.status === "rejected") {
+      warnings.push(
+        `reachable critical code findings unavailable: ${reachableRes.reason instanceof Error ? reachableRes.reason.message : String(reachableRes.reason)}`,
+      );
+    }
+  }
+
+  const source: SecurityWatchResult["source"] =
+    sources.size === 0
+      ? "none"
+      : sources.size > 1
+        ? "mixed"
+        : sources.has("eshu-http")
+          ? "eshu-http"
+          : "eshu-mcp";
+
+  const scopeFilters: SecurityWatchResult["scope_filters"] =
+    resolvedAccounts.length > 0 ||
+    opts.environment ||
+    excludeRepoSet.size > 0 ||
+    excludePrefixes.length > 0
+      ? {
+          accounts: resolvedAccounts.length > 0 ? resolvedAccounts : undefined,
+          environment: opts.environment,
+          exclude_repos: excludeRepoSet.size > 0 ? Array.from(excludeRepoSet).sort() : undefined,
+          exclude_repo_prefixes: excludePrefixes.length > 0 ? excludePrefixes : undefined,
+        }
+      : undefined;
+
+  const totalNew =
+    newCloudCves.length + newKevCodeFindings.length + newReachableCriticalFindings.length;
+
+  return {
+    result: {
+      generated_at: now.toISOString(),
+      window_hours: windowHours,
+      source,
+      total_new_exposures: totalNew,
+      new_cloud_cves: newCloudCves,
+      new_kev_code_findings: newKevCodeFindings,
+      new_reachable_critical_findings: newReachableCriticalFindings,
+      suppressed_seen_cloud_count: suppressedSeenCloud,
+      suppressed_seen_code_count: suppressedSeenCode,
+      excluded_repo_findings_count: excludedRepoCount,
+      scope_filters: scopeFilters,
+      warnings,
+    },
+    pending_seen_ids: Array.from(pendingSeenIds),
   };
 }

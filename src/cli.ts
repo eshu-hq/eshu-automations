@@ -5,9 +5,10 @@
 import path from "node:path";
 import {
   buildDailyVulnerabilityDigest,
-  DEFAULT_AWS_BULLETINS_RSS,
+  commitWatchState,
   filterBulletinFeed,
   hasObservedImpact,
+  watchNewExposures,
 } from "./automations/security/alerts";
 import { createSlackBotServer } from "./bots/slack-server";
 import { loadAccountMap, type AutomationConfig } from "./config";
@@ -16,6 +17,7 @@ import {
   formatCveCorrelationSlack,
   formatDailyDigestSlack,
   formatFilterFeedSlackBatch,
+  formatSecurityWatchSlack,
   postSlackBotMessage,
   postSlackWebhook,
   type SlackMessagePayload,
@@ -45,17 +47,20 @@ const ROOT_HELP = `Usage: eshu-automations <domain> <subcommand> [options]
 Deterministic Eshu-backed operational & security automations for Slack, webhooks, and CI/Kubernetes jobs.
 
 Domains:
-  security <digest|filter-feed|correlate>   Vulnerability digests, RSS/KEV bulletin filters, and CVE correlation
-  bot slack                                 Run the interactive Slack slash-command HTTP server (/eshu ...)
+  security <digest|watch|filter-feed|correlate>  Vulnerability digests, Eshu-native watch, RSS filters, CVE correlation
+  bot slack                                      Run the interactive Slack slash-command HTTP server (/eshu ...)
 
 Run "eshu-automations <domain> --help" for subcommand options.`;
 
-const SECURITY_HELP = `Usage: eshu-automations security <digest|filter-feed|correlate> [options]
+const SECURITY_HELP = `Usage: eshu-automations security <digest|watch|filter-feed|correlate> [options]
 
 Subcommands:
   digest                      Build daily vulnerability digest (new Critical cloud CVEs with
                               hydrated resource names, active CISA KEV code findings, top
                               remediation actions, unticketed exposures)
+  watch                       Eshu-native deduplicated exposure watcher (no external RSS):
+                              alerts Slack/webhook ONLY when net-new Critical cloud CVEs,
+                              CISA KEV, or reachable Critical code findings appear
   filter-feed                 Poll an RSS/Atom/CISA-KEV feed, correlate CVEs via Eshu,
                               drop zero-impact bulletins, and emit ONLY hits affecting your fleet
   correlate <CVE-ID>          Correlate a single CVE end-to-end across code, images,
@@ -91,8 +96,15 @@ Digest options:
   --state-file <path>         JSON file tracking already-notified finding IDs
   --only-new                  Only include findings not present in --state-file
 
+Watch options:
+  --window-hours <n>          Lookback window for cloud CVEs (default: 24)
+  --state-file <path>         JSON file tracking already-alerted exposures (required for dedup)
+  --seed-state                Record current exposures in --state-file without posting alerts
+  --no-reachable              Alert only on Critical cloud CVEs + CISA KEV code findings
+  --account-id / --accounts / --environment / --exclude-repos / --exclude-repo-prefix
+
 Filter-feed options:
-  --feed-url <url>            RSS/Atom/JSON feed URL (default: ${DEFAULT_AWS_BULLETINS_RSS})
+  --feed-url <url>            RSS/Atom/JSON feed URL (required unless --feed-file is set)
   --feed-file <path>          Read bulletin feed from a local file
   --max-items <n>             Maximum feed items to inspect (default: 30)
   --state-file <path>         JSON file tracking already-processed bulletin IDs`;
@@ -154,6 +166,8 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
   let hydrateResourceNames = true;
   let stateFile: string | undefined;
   let onlyNew = false;
+  let seedState = false;
+  let includeReachable = true;
   let feedUrl: string | undefined;
   let feedFile: string | undefined;
   let maxItems = 30;
@@ -253,6 +267,10 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
         i++;
       } else if (arg === "--only-new") {
         onlyNew = true;
+      } else if (arg === "--seed-state") {
+        seedState = true;
+      } else if (arg === "--no-reachable") {
+        includeReachable = false;
       } else if (arg === "--feed-url") {
         feedUrl = requireFlagValue(rest, i, arg);
         i++;
@@ -351,7 +369,116 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
     return 0;
   }
 
+  if (sub === "watch") {
+    const isPreviewOnly = dryRun || slackPayloadOut || jsonOut;
+    if (seedState && !stateFile) {
+      io.stderr("Error: --seed-state requires --state-file <path>\n");
+      return 2;
+    }
+    if (!seedState && !isPreviewOnly && !stateFile) {
+      io.stderr(
+        "Error: security watch requires --state-file <path> for deduplication (pass --dry-run to preview without state)\n",
+      );
+      return 2;
+    }
+    const hasSink = Boolean(slackWebhook || (slackBotToken && slackChannel) || genericWebhookUrl);
+    if (!seedState && !isPreviewOnly && !hasSink) {
+      io.stderr(
+        "Error: no alert sink configured (set SLACK_WEBHOOK_URL, SLACK_BOT_TOKEN+SLACK_CHANNEL, or ESHU_WEBHOOK_URL; or pass --dry-run / --slack-payload / --json)\n",
+      );
+      return 2;
+    }
+
+    const run = await watchNewExposures(client, {
+      config,
+      windowHours,
+      accountId,
+      accounts: accounts.length > 0 ? accounts : undefined,
+      environment,
+      excludeRepos: excludeRepos.length > 0 ? excludeRepos : undefined,
+      excludeRepoPrefixes: excludeRepoPrefixes.length > 0 ? excludeRepoPrefixes : undefined,
+      includeReachable,
+      hydrateResourceNames,
+      stateFile,
+    });
+    const { result, pending_seen_ids: pendingSeenIds } = run;
+    if (result.source === "none" && result.warnings.length > 0) {
+      io.stderr(
+        `Error: all Eshu security watch queries failed (${result.warnings.join("; ")})\n`,
+      );
+      return 1;
+    }
+    const slackPayload = formatSecurityWatchSlack(result, config);
+
+    let postedSlack = false;
+    let postedWebhook = false;
+    let seeded = false;
+
+    if (seedState) {
+      if (!dryRun && stateFile) {
+        commitWatchState(stateFile, pendingSeenIds);
+        seeded = true;
+      }
+    } else if (slackPayload) {
+      postedSlack = await deliverSlack(slackPayload);
+      postedWebhook = await deliverWebhook({ event: "eshu.security.watch", watch: result });
+      // Commit seen exposure IDs ONLY after at least one sink actually delivered
+      // (never on --dry-run and never when no sink was configured).
+      if (!dryRun && stateFile && (postedSlack || postedWebhook)) {
+        commitWatchState(stateFile, pendingSeenIds);
+      }
+    }
+
+    if (slackPayloadOut) {
+      io.stdout(JSON.stringify(slackPayload, null, 2) + "\n");
+    } else if (jsonOut) {
+      io.stdout(
+        JSON.stringify(
+          {
+            watch: result,
+            slack_payload: slackPayload,
+            posted_slack: postedSlack,
+            posted_webhook: postedWebhook,
+            seeded,
+            dry_run: dryRun,
+          },
+          null,
+          2,
+        ) + "\n",
+      );
+    } else if (seedState) {
+      io.stdout(
+        `Seeded watch baseline: ${pendingSeenIds.length} exposure key(s) recorded${seeded ? ` in ${stateFile}` : " (dry-run)"}.\n`,
+      );
+      if (result.warnings.length > 0) {
+        io.stderr(`Warnings: ${result.warnings.join("; ")}\n`);
+      }
+    } else if (!slackPayload) {
+      const totalSuppressed =
+        result.suppressed_seen_cloud_count + result.suppressed_seen_code_count;
+      io.stdout(
+        `No new exposures since last check (${totalSuppressed} previously alerted exposure(s) suppressed).\n`,
+      );
+      if (result.warnings.length > 0) {
+        io.stderr(`Warnings: ${result.warnings.join("; ")}\n`);
+      }
+    } else {
+      io.stdout(`${slackPayload.text}\n`);
+      if (postedSlack) io.stdout("Delivered security watch alert to Slack.\n");
+      if (postedWebhook) io.stdout("Delivered security watch alert to JSON webhook.\n");
+      if (dryRun) io.stdout("Dry-run: skipped sink delivery and state update.\n");
+      if (result.warnings.length > 0) {
+        io.stderr(`Warnings: ${result.warnings.join("; ")}\n`);
+      }
+    }
+    return 0;
+  }
+
   if (sub === "filter-feed") {
+    if (!feedUrl && !feedFile) {
+      io.stderr("Error: filter-feed requires --feed-url <url> or --feed-file <path>\n");
+      return 2;
+    }
     const result = await filterBulletinFeed(client, {
       feedUrl,
       feedFile,
@@ -438,7 +565,9 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
     return 0;
   }
 
-  io.stderr(`Error: unknown security subcommand "${sub}". Expected: digest, filter-feed, correlate\n`);
+  io.stderr(
+    `Error: unknown security subcommand "${sub}". Expected: digest, watch, filter-feed, correlate\n`,
+  );
   return 2;
 }
 

@@ -84,3 +84,23 @@ export interface FilterFeedResult {
   matched: MatchedBulletin[];
   warnings: string[];
 }
+
+export interface SecurityWatchResult {
+  generated_at: string;
+  window_hours: number;
+  source: "eshu-http" | "eshu-mcp" | "mixed" | "none";
+  total_new_exposures: number;
+  new_cloud_cves: NewCloudCveGroup[];
+  new_kev_code_findings: EshuSupplyChainFinding[];
+  new_reachable_critical_findings: EshuSupplyChainFinding[];
+  suppressed_seen_cloud_count: number;
+  suppressed_seen_code_count: number;
+  excluded_repo_findings_count: number;
+  scope_filters?: {
+    accounts?: string[];
+    environment?: string;
+    exclude_repos?: string[];
+    exclude_repo_prefixes?: string[];
+  };
+  warnings: string[];
+}

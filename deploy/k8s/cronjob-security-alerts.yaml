@@ -102,10 +102,14 @@ spec:
 apiVersion: batch/v1
 kind: CronJob
 metadata:
-  name: eshu-bulletin-cve-filter
+  # Upgrade note: if migrating from the earlier `eshu-bulletin-cve-filter`
+  # CronJob without GitOps pruning, delete the old CronJob after applying:
+  #   kubectl delete cronjob eshu-bulletin-cve-filter -n eshu
+  name: eshu-security-exposure-watch
   namespace: eshu
 spec:
-  # Every 2 hours: polls AWS Security Bulletins RSS and posts ONLY CVEs affecting your fleet
+  # Every 2 hours: queries Eshu directly for net-new Critical cloud CVEs,
+  # CISA KEV, and reachable Critical code exposures (deduplicated via PVC state).
   schedule: "0 */2 * * *"
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
@@ -124,21 +128,19 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           containers:
-            - name: filter-feed
+            - name: watch
               # Pin to an immutable release tag or @sha256 digest in production
               image: ghcr.io/eshu-hq/eshu-automations:main
               imagePullPolicy: Always
               args:
                 - "security"
-                - "filter-feed"
-                - "--feed-url"
-                - "https://aws.amazon.com/security/security-bulletins/rss/recent.rss"
-                - "--max-items"
-                - "25"
+                - "watch"
+                - "--window-hours"
+                - "24"
                 - "--account-map"
                 - "/etc/eshu-automations/account-map.json"
                 - "--state-file"
-                - "/var/lib/eshu-automations/bulletin-state.json"
+                - "/var/lib/eshu-automations/watch-state.json"
                 - "--timeout-ms"
                 - "20000"
               env:

@@ -53,23 +53,40 @@ npx eshu-automations security digest --window-hours 24 --state-file ./state.json
 npx eshu-automations security digest --webhook-url https://hooks.example.com/eshu
 ```
 
-### 2. Smart CVE Bulletin Filter (Replaces Noisy RSS Feeds)
+### 2. Eshu-Native Exposure Watcher (Recommended — Zero External RSS)
 
-Polls AWS Security Bulletins RSS (or CISA KEV JSON / any RSS/Atom feed), correlates every CVE against Eshu (`GET /api/v0/security/cve/{cve_id}/correlation`), silently drops zero-impact bulletins, and alerts only when your repositories, images, or cloud resources are affected:
+Polls Eshu directly every 1–2 hours for net-new Critical cloud CVEs, active CISA KEV code findings, and reachable Critical supply-chain exposures. Persists alerted exposure keys in `--state-file` **only after** delivery succeeds, so repeat runs never re-send the previous Slack message and stay silent when nothing is new:
+
+```bash
+# Seed baseline state on first rollout without posting historical findings
+npx eshu-automations security watch \
+  --window-hours 24 \
+  --state-file ./watch-state.json \
+  --seed-state
+
+# Run on a schedule (alerts Slack ONLY on net-new exposures)
+npx eshu-automations security watch \
+  --window-hours 24 \
+  --state-file ./watch-state.json
+```
+
+### 3. Smart External Bulletin Filter (Optional — Bring Your Own RSS/Atom/JSON Feed)
+
+If you still subscribe to a custom vendor security RSS/Atom/JSON feed outside Eshu's native NVD/OSV/GHSA/KEV collectors, `filter-feed` correlates every mentioned CVE against Eshu (`GET /api/v0/security/cve/{cve_id}/correlation`), silently drops zero-impact bulletins, and alerts only when your repositories, images, or cloud resources are affected:
 
 ```bash
 npx eshu-automations security filter-feed \
-  --feed-url https://aws.amazon.com/security/security-bulletins/rss/recent.rss \
+  --feed-url https://advisories.example.com/security.rss \
   --state-file ./state.json
 ```
 
-### 3. On-Demand CVE Correlation
+### 4. On-Demand CVE Correlation
 
 ```bash
 npx eshu-automations security correlate CVE-2026-111497 --json
 ```
 
-### 4. Interactive Slack Bot (`/eshu`)
+### 5. Interactive Slack Bot (`/eshu`)
 
 Runs a lightweight HTTP server (`POST /slack/commands`, `GET /healthz`) with Slack HMAC-SHA256 request signature verification and async `response_url` delivery:
 
