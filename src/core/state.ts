@@ -19,21 +19,39 @@ export function loadAlertState(stateFilePath?: string): AlertStateFile {
     seen_bulletin_ids: [],
   };
   if (!stateFilePath || !fs.existsSync(stateFilePath)) return empty;
+
+  let raw: string;
   try {
-    const parsed = JSON.parse(fs.readFileSync(stateFilePath, "utf8")) as Partial<AlertStateFile>;
-    return {
-      version: 1,
-      updated_at: typeof parsed.updated_at === "string" ? parsed.updated_at : empty.updated_at,
-      seen_finding_ids: Array.isArray(parsed.seen_finding_ids)
-        ? parsed.seen_finding_ids.filter((x): x is string => typeof x === "string")
-        : [],
-      seen_bulletin_ids: Array.isArray(parsed.seen_bulletin_ids)
-        ? parsed.seen_bulletin_ids.filter((x): x is string => typeof x === "string")
-        : [],
-    };
-  } catch {
-    return empty;
+    raw = fs.readFileSync(stateFilePath, "utf8");
+  } catch (err) {
+    throw new Error(
+      `Failed to read state file "${stateFilePath}": ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Corrupt state file "${stateFilePath}" (${err instanceof Error ? err.message : String(err)}). Inspect or delete the file to reset deduplication state.`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `Corrupt state file "${stateFilePath}" (expected a JSON object). Inspect or delete the file to reset deduplication state.`,
+    );
+  }
+  const rec = parsed as Partial<AlertStateFile>;
+  return {
+    version: 1,
+    updated_at: typeof rec.updated_at === "string" ? rec.updated_at : empty.updated_at,
+    seen_finding_ids: Array.isArray(rec.seen_finding_ids)
+      ? rec.seen_finding_ids.filter((x): x is string => typeof x === "string")
+      : [],
+    seen_bulletin_ids: Array.isArray(rec.seen_bulletin_ids)
+      ? rec.seen_bulletin_ids.filter((x): x is string => typeof x === "string")
+      : [],
+  };
 }
 
 export function saveAlertState(stateFilePath: string, state: AlertStateFile): void {

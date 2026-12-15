@@ -102,13 +102,18 @@ const BOT_HELP = `Usage: eshu-automations bot slack [options]
 Starts an HTTP server handling Slack slash commands (/eshu cve|digest|actions|posture)
 with HMAC-SHA256 signature verification and async response_url delivery.
 
+Endpoints:
+  POST /slack/commands        Slack slash-command receiver (HMAC-SHA256 verified)
+  GET  /healthz               Liveness probe (200 when process is up)
+  GET  /readyz                Readiness probe (200 when Eshu client is configured, 503 otherwise)
+
 Options:
-  --port <n>                  Listen port (default: PORT or 3000)
+  --port <n>                  Listen port 1..65535 (default: PORT or 3000)
   --host <addr>               Bind address (default: 0.0.0.0)
   --signing-secret <secret>   Slack Signing Secret (default: SLACK_SIGNING_SECRET)
   --eshu-url <url>            Eshu base URL (default: ESHU_URL / ESHU_API_URL)
   --eshu-token <token>        Eshu Bearer token (default: ESHU_API_TOKEN / ESHU_TOKEN)
-  --timeout-ms <ms>           HTTP timeout per Eshu call in ms (default: 20000)
+  --timeout-ms <ms>           HTTP timeout per Eshu call in ms >= 500 (default: 20000)
   --account-map <file.json>   JSON map of account ID -> alias (or ESHU_ACCOUNT_MAP_JSON)
   --github-org <org>          Default GitHub org for repo links (default: ESHU_GITHUB_ORG)
   --org-label <label>         Display label for Slack headers (default: ESHU_ORG_LABEL)`;
@@ -351,6 +356,7 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
       feedUrl,
       feedFile,
       maxItems,
+      timeoutMs,
       stateFile,
       updateState: !dryRun,
     });
@@ -492,6 +498,12 @@ async function handleBot(argv: string[], io: CliIo): Promise<number> {
       } else {
         throw new Error(`Unknown option "${arg}"`);
       }
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error("--port (or PORT) must be an integer between 1 and 65535");
+    }
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 500) {
+      throw new Error("--timeout-ms must be a number >= 500");
     }
   } catch (err) {
     io.stderr(`Error: ${err instanceof Error ? err.message : String(err)}\n`);

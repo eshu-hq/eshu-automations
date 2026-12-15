@@ -200,7 +200,18 @@ export function createSlackBotServer(opts: SlackBotServerOptions): http.Server {
   return http.createServer(async (req, res) => {
     const urlPath = (req.url ?? "/").split("?")[0];
 
-    if (req.method === "GET" && (urlPath === "/healthz" || urlPath === "/readyz")) {
+    if (req.method === "GET" && urlPath === "/healthz") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (req.method === "GET" && urlPath === "/readyz") {
+      if (!opts.client.isConfigured()) {
+        res.writeHead(503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "eshu_not_configured" }));
+        return;
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true }));
       return;

@@ -12,6 +12,7 @@ export async function postJsonWebhook(
   options?: {
     bearerToken?: string;
     headers?: Record<string, string>;
+    allowInsecureHttp?: boolean;
     fetchFn?: typeof fetch;
     timeoutMs?: number;
   },
@@ -19,6 +20,15 @@ export async function postJsonWebhook(
   const trimmed = webhookUrl.trim();
   if (!/^https?:\/\//i.test(trimmed)) {
     throw new Error("Invalid webhook URL (expected http:// or https://)");
+  }
+  if (
+    options?.bearerToken &&
+    !/^https:\/\//i.test(trimmed) &&
+    !options.allowInsecureHttp
+  ) {
+    throw new Error(
+      "Refusing to send Bearer token over plaintext http:// webhook URL (use https://)",
+    );
   }
   const fetchFn = options?.fetchFn ?? fetch;
   const timeoutMs = options?.timeoutMs ?? 10_000;

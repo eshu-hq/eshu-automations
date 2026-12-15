@@ -24,7 +24,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: slack-bot
+          # Pin to an immutable release tag or @sha256 digest in production
           image: ghcr.io/eshu-hq/eshu-automations:main
+          imagePullPolicy: Always
           args:
             - "bot"
             - "slack"

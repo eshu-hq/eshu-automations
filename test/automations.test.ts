@@ -11,10 +11,15 @@ import {
   buildDailyVulnerabilityDigest,
   filterBulletinFeed,
 } from "../src/automations/security/alerts";
-import { executeSlashCommand, verifySlackSignature } from "../src/bots/slack-server";
+import {
+  createSlackBotServer,
+  executeSlashCommand,
+  verifySlackSignature,
+} from "../src/bots/slack-server";
 import { run } from "../src/cli";
 import { formatAccount, loadAccountMap, resolveAccountId } from "../src/config";
 import { extractCveIds, parseBulletinFeed } from "../src/core/rss";
+import { loadAlertState } from "../src/core/state";
 import { EshuClient } from "../src/eshu-client";
 import {
   formatCveCorrelationSlack,
@@ -193,6 +198,81 @@ describe("filterBulletinFeed", () => {
     assert.equal(second.skipped_seen, 2);
     assert.equal(second.matched.length, 0);
 
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("does not mark bulletin as seen when CVE correlation fails transiently, and retries cleanly", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eshu-auto-retry-"));
+    const feedPath = path.join(tmpDir, "feed.xml");
+    const statePath = path.join(tmpDir, "state.json");
+    fs.writeFileSync(
+      feedPath,
+      `<rss><channel>
+        <item><title>Impacting (CVE-2026-20002)</title><guid>B-RETRY</guid><description>CVE-2026-20002</description></item>
+      </channel></rss>`,
+      "utf8",
+    );
+
+    let failNext = true;
+    const client = new EshuClient({
+      baseUrl: "http://eshu.local:8080",
+      fetchFn: async () => {
+        if (failNext) {
+          return jsonResponse({ error: "transient_outage" }, 503);
+        }
+        return jsonResponse({
+          data: {
+            cve_id: "CVE-2026-20002",
+            vulnerability: { severity_label: "CRITICAL", cvss_score: 9.8, known_exploited: true },
+            code_impact: [{ finding_id: "f1", repository_name: "acme/api" }],
+            security_alerts: [],
+            containers_and_sboms: { container_images: [], sbom_attachments: [] },
+            cloud_runtime: [],
+            blast_radius: [],
+            missing_bridges: [],
+            summary: {
+              code_repos_count: 1,
+              alerts_count: 0,
+              container_images_count: 0,
+              sbom_attachments_count: 0,
+              cloud_findings_count: 0,
+              cloud_accounts: [],
+              toxic_hosts_count: 0,
+              correlates_code_and_cloud: false,
+            },
+          },
+        });
+      },
+    });
+
+    const first = await filterBulletinFeed(client, {
+      feedFile: feedPath,
+      stateFile: statePath,
+      updateState: true,
+    });
+    assert.equal(first.matched.length, 0);
+    assert.equal(first.dropped_irrelevant, 0);
+    assert.equal(first.warnings.length, 1);
+    assert.deepEqual(loadAlertState(statePath).seen_bulletin_ids, []);
+
+    failNext = false;
+    const second = await filterBulletinFeed(client, {
+      feedFile: feedPath,
+      stateFile: statePath,
+      updateState: true,
+    });
+    assert.equal(second.skipped_seen, 0);
+    assert.equal(second.matched.length, 1);
+    assert.deepEqual(loadAlertState(statePath).seen_bulletin_ids, ["B-RETRY"]);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("loadAlertState throws clearly on corrupt JSON instead of resetting silently", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eshu-auto-corrupt-"));
+    const statePath = path.join(tmpDir, "state.json");
+    fs.writeFileSync(statePath, "{not valid json", "utf8");
+    assert.throws(() => loadAlertState(statePath), /Corrupt state file/);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 });
@@ -415,6 +495,20 @@ describe("buildDailyVulnerabilityDigest + EC2 name hydration + sinks", () => {
       },
     );
     assert.equal(genericAuth, "Bearer secret-123");
+
+    await assert.rejects(
+      () =>
+        postJsonWebhook(
+          "http://insecure.example.com/hook",
+          { ok: true },
+          { bearerToken: "secret-123" },
+        ),
+      /Refusing to send Bearer token over plaintext http/,
+    );
+    await assert.rejects(
+      () => postSlackWebhook("http://hooks.slack.com/services/TEXAMPLE/BEXAMPLE/EXAMPLETOKEN", slack),
+      /must use https/,
+    );
   });
 });
 
@@ -511,10 +605,36 @@ describe("Slack slash-command bot & CLI", () => {
     }).attachments?.[0]?.color, "#12B76A");
   });
 
-  test("CLI help commands exit 0 cleanly", async () => {
+  test("CLI help and bot argument validation work cleanly", async () => {
     let out = "";
     const code = await run(["--help"], { stdout: (s) => (out += s), stderr: () => {} });
     assert.equal(code, 0);
     assert.match(out, /eshu-automations/);
+
+    let err = "";
+    const badPort = await run(["bot", "slack", "--port", "not-a-port"], {
+      stdout: () => {},
+      stderr: (s) => (err += s),
+    });
+    assert.equal(badPort, 2);
+    assert.match(err, /--port/);
+
+    // Verify /readyz fails closed (503) when Eshu is not configured, while /healthz returns 200
+    const unconfiguredClient = new EshuClient({ baseUrl: "" });
+    const server = createSlackBotServer({
+      client: unconfiguredClient,
+      signingSecret: "test-secret",
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === "object");
+      const health = await fetch(`http://127.0.0.1:${addr.port}/healthz`);
+      assert.equal(health.status, 200);
+      const ready = await fetch(`http://127.0.0.1:${addr.port}/readyz`);
+      assert.equal(ready.status, 503);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

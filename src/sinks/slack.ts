@@ -546,8 +546,8 @@ export async function postSlackWebhook(
   timeoutMs = 10_000,
 ): Promise<void> {
   const trimmed = webhookUrl.trim();
-  if (!/^https?:\/\//i.test(trimmed)) {
-    throw new Error("Invalid Slack webhook URL");
+  if (!/^https:\/\//i.test(trimmed)) {
+    throw new Error("Invalid Slack webhook URL (must use https://)");
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);

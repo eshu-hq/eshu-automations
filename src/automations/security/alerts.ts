@@ -444,11 +444,16 @@ export interface FilterFeedOptions {
   feedUrl?: string;
   feedFile?: string;
   maxItems?: number;
+  timeoutMs?: number;
+  maxFeedBytes?: number;
   stateFile?: string;
   updateState?: boolean;
   fetchFn?: typeof fetch;
   now?: Date;
 }
+
+const DEFAULT_FEED_TIMEOUT_MS = 15_000;
+const DEFAULT_MAX_FEED_BYTES = 5 * 1024 * 1024; // 5 MiB
 
 export async function filterBulletinFeed(
   client: EshuClient,
@@ -457,6 +462,8 @@ export async function filterBulletinFeed(
   const now = opts.now ?? new Date();
   const warnings: string[] = [];
   const fetchFn = opts.fetchFn ?? fetch;
+  const timeoutMs = Math.max(500, opts.timeoutMs ?? DEFAULT_FEED_TIMEOUT_MS);
+  const maxFeedBytes = Math.max(1024, opts.maxFeedBytes ?? DEFAULT_MAX_FEED_BYTES);
 
   let rawFeed = "";
   let feedSource = "";
@@ -465,14 +472,32 @@ export async function filterBulletinFeed(
     rawFeed = fs.readFileSync(opts.feedFile, "utf8");
   } else {
     feedSource = opts.feedUrl ?? DEFAULT_AWS_BULLETINS_RSS;
-    const res = await fetchFn(feedSource, {
-      method: "GET",
-      headers: { Accept: "application/rss+xml, application/atom+xml, application/json, text/xml" },
-    });
-    if (!res.ok) {
-      throw new Error(`Failed to fetch feed ${feedSource}: HTTP ${res.status}`);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetchFn(feedSource, {
+        method: "GET",
+        headers: {
+          Accept: "application/rss+xml, application/atom+xml, application/json, text/xml",
+        },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`Failed to fetch feed ${feedSource}: HTTP ${res.status}`);
+      }
+      const contentLenHeader = res.headers?.get?.("content-length");
+      if (contentLenHeader && Number(contentLenHeader) > maxFeedBytes) {
+        throw new Error(
+          `Feed ${feedSource} exceeds max size (${contentLenHeader} > ${maxFeedBytes} bytes)`,
+        );
+      }
+      rawFeed = await res.text();
+      if (Buffer.byteLength(rawFeed, "utf8") > maxFeedBytes) {
+        throw new Error(`Feed ${feedSource} body exceeds max size (${maxFeedBytes} bytes)`);
+      }
+    } finally {
+      clearTimeout(timer);
     }
-    rawFeed = await res.text();
   }
 
   const allItems = parseBulletinFeed(rawFeed);
@@ -499,6 +524,7 @@ export async function filterBulletinFeed(
     }
 
     const hitCorrelations: EshuCveCorrelation[] = [];
+    let hadCorrelationFailure = false;
     for (const cveId of item.cves) {
       if (!correlationCache.has(cveId)) {
         try {
@@ -512,14 +538,14 @@ export async function filterBulletinFeed(
         }
       }
       const corr = correlationCache.get(cveId);
-      if (corr && hasObservedImpact(corr)) {
+      if (corr === null || corr === undefined) {
+        hadCorrelationFailure = true;
+      } else if (hasObservedImpact(corr)) {
         hitCorrelations.push(corr);
       }
     }
 
-    if (hitCorrelations.length === 0) {
-      droppedIrrelevant += 1;
-    } else {
+    if (hitCorrelations.length > 0) {
       const accounts = new Set<string>();
       const repos = new Set<string>();
       let cloudFindings = 0;
@@ -540,9 +566,13 @@ export async function filterBulletinFeed(
         total_toxic_hosts: toxicHosts,
         affected_accounts: Array.from(accounts).sort(),
       });
+    } else if (!hadCorrelationFailure) {
+      droppedIrrelevant += 1;
     }
 
-    if (opts.stateFile && opts.updateState) {
+    // Never mark a bulletin as seen if any CVE correlation failed transiently,
+    // so the next run retries it instead of silently suppressing alerts.
+    if (opts.stateFile && opts.updateState && !hadCorrelationFailure) {
       state.seen_bulletin_ids.push(item.id);
     }
   }
