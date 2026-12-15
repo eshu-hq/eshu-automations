@@ -1,0 +1,181 @@
+# Generic Kubernetes CronJob manifests for Eshu security alerts.
+# Deploy into your Eshu namespace so pods reach Eshu over ClusterIP.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: eshu-automations-config
+  namespace: eshu
+data:
+  # Map cloud account IDs to human-readable aliases for Slack cards.
+  account-map.json: |
+    {
+      "111122223333": "prod",
+      "444455556666": "staging"
+    }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: eshu-daily-vulnerability-digest
+  namespace: eshu
+spec:
+  # Daily at 13:30 UTC
+  schedule: "30 13 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 300
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: digest
+              # Pin to an immutable release tag or @sha256 digest in production
+              image: ghcr.io/eshu-hq/eshu-automations:main
+              imagePullPolicy: Always
+              args:
+                - "security"
+                - "digest"
+                - "--window-hours"
+                - "24"
+                - "--top-actions"
+                - "4"
+                - "--account-map"
+                - "/etc/eshu-automations/account-map.json"
+                - "--timeout-ms"
+                - "20000"
+              env:
+                - name: ESHU_URL
+                  value: "http://eshu-api.eshu.svc.cluster.local:8080"
+                - name: ESHU_API_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: eshu-automations-secrets
+                      key: eshu-api-token
+                - name: SLACK_WEBHOOK_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: eshu-automations-secrets
+                      key: slack-webhook-url
+              volumeMounts:
+                - name: config
+                  mountPath: /etc/eshu-automations
+                  readOnly: true
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+          volumes:
+            - name: config
+              configMap:
+                name: eshu-automations-config
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: eshu-automations-state
+  namespace: eshu
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Mi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: eshu-bulletin-cve-filter
+  namespace: eshu
+spec:
+  # Every 2 hours: polls AWS Security Bulletins RSS and posts ONLY CVEs affecting your fleet
+  schedule: "0 */2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 300
+      template:
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            fsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: filter-feed
+              # Pin to an immutable release tag or @sha256 digest in production
+              image: ghcr.io/eshu-hq/eshu-automations:main
+              imagePullPolicy: Always
+              args:
+                - "security"
+                - "filter-feed"
+                - "--feed-url"
+                - "https://aws.amazon.com/security/security-bulletins/rss/recent.rss"
+                - "--max-items"
+                - "25"
+                - "--account-map"
+                - "/etc/eshu-automations/account-map.json"
+                - "--state-file"
+                - "/var/lib/eshu-automations/bulletin-state.json"
+                - "--timeout-ms"
+                - "20000"
+              env:
+                - name: ESHU_URL
+                  value: "http://eshu-api.eshu.svc.cluster.local:8080"
+                - name: ESHU_API_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: eshu-automations-secrets
+                      key: eshu-api-token
+                - name: SLACK_WEBHOOK_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: eshu-automations-secrets
+                      key: slack-webhook-url
+              volumeMounts:
+                - name: config
+                  mountPath: /etc/eshu-automations
+                  readOnly: true
+                - name: state
+                  mountPath: /var/lib/eshu-automations
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+          volumes:
+            - name: config
+              configMap:
+                name: eshu-automations-config
+            - name: state
+              persistentVolumeClaim:
+                claimName: eshu-automations-state

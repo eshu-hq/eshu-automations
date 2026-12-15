@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 eshu-hq
+
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, test } from "node:test";
+import {
+  buildDailyVulnerabilityDigest,
+  filterBulletinFeed,
+} from "../src/automations/security/alerts";
+import {
+  createSlackBotServer,
+  executeSlashCommand,
+  verifySlackSignature,
+} from "../src/bots/slack-server";
+import { run } from "../src/cli";
+import { formatAccount, loadAccountMap, resolveAccountId } from "../src/config";
+import { extractCveIds, parseBulletinFeed } from "../src/core/rss";
+import { loadAlertState } from "../src/core/state";
+import { EshuClient } from "../src/eshu-client";
+import {
+  formatCveCorrelationSlack,
+  formatDailyDigestSlack,
+  formatFilterFeedSlackBatch,
+  postSlackBotMessage,
+  postSlackWebhook,
+} from "../src/sinks/slack";
+import { postJsonWebhook } from "../src/sinks/webhook";
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ "content-type": "application/json" }),
+    json: async () => body,
+    text: async () => JSON.stringify(body),
+  } as unknown as Response;
+}
+
+describe("config & account map", () => {
+  test("loads account map JSON and resolves/formats aliases", () => {
+    const map = loadAccountMap({
+      accountMapJson: JSON.stringify({
+        "111122223333": "prod-app",
+        "444455556666": "staging-app",
+      }),
+    });
+    assert.equal(formatAccount("111122223333", map, false), "prod-app");
+    assert.equal(formatAccount("111122223333", map, true), "prod-app (111122223333)");
+    assert.equal(formatAccount("999999999999", map, false), "999999999999");
+    assert.equal(resolveAccountId("PROD-APP", map), "111122223333");
+    assert.equal(resolveAccountId("444455556666", map), "444455556666");
+  });
+});
+
+describe("RSS & CISA KEV bulletin parser", () => {
+  test("extracts unique sorted CVE IDs and parses RSS 2.0 + CISA KEV JSON", () => {
+    assert.deepEqual(
+      extractCveIds("Detected cve-2026-10001, CVE-2026-10002, and CVE-2026-10001."),
+      ["CVE-2026-10001", "CVE-2026-10002"],
+    );
+
+    const xml = `<rss version="2.0"><channel>
+      <item>
+        <title><![CDATA[Cloud Advisory (CVE-2026-10001)]]></title>
+        <guid>ADV-001</guid>
+        <link>https://example.com/adv-001</link>
+        <pubDate>Mon, 14 Dec 2026 12:00:00 GMT</pubDate>
+        <description>Affects unrelated service CVE-2026-10001.</description>
+      </item>
+    </channel></rss>`;
+    const rss = parseBulletinFeed(xml);
+    assert.equal(rss.length, 1);
+    assert.equal(rss[0].id, "ADV-001");
+    assert.deepEqual(rss[0].cves, ["CVE-2026-10001"]);
+
+    const kev = parseBulletinFeed(
+      JSON.stringify({
+        vulnerabilities: [
+          {
+            cveID: "CVE-2026-20002",
+            vulnerabilityName: "Example Library RCE",
+            dateAdded: "2026-12-14",
+            shortDescription: "Remote code execution.",
+          },
+        ],
+      }),
+    );
+    assert.equal(kev.length, 1);
+    assert.deepEqual(kev[0].cves, ["CVE-2026-20002"]);
+  });
+});
+
+describe("filterBulletinFeed", () => {
+  test("drops zero-impact bulletins, keeps hits, and deduplicates via state file", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eshu-auto-feed-"));
+    const feedPath = path.join(tmpDir, "feed.xml");
+    const statePath = path.join(tmpDir, "state.json");
+    fs.writeFileSync(
+      feedPath,
+      `<rss><channel>
+        <item><title>Irrelevant (CVE-2026-10001)</title><guid>B-1</guid><description>CVE-2026-10001</description></item>
+        <item><title>Impacting (CVE-2026-20002)</title><guid>B-2</guid><link>https://example.com/b2</link><description>CVE-2026-20002</description></item>
+      </channel></rss>`,
+      "utf8",
+    );
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes("CVE-2026-10001")) {
+        return jsonResponse({
+          data: {
+            cve_id: "CVE-2026-10001",
+            vulnerability: { severity_label: "CRITICAL", cvss_score: 9.3, known_exploited: false },
+            code_impact: [],
+            security_alerts: [],
+            containers_and_sboms: { container_images: [], sbom_attachments: [] },
+            cloud_runtime: [],
+            blast_radius: [],
+            missing_bridges: [],
+            summary: {
+              code_repos_count: 0,
+              alerts_count: 0,
+              container_images_count: 0,
+              sbom_attachments_count: 0,
+              cloud_findings_count: 0,
+              cloud_accounts: [],
+              toxic_hosts_count: 0,
+              correlates_code_and_cloud: false,
+            },
+          },
+        });
+      }
+      return jsonResponse({
+        data: {
+          cve_id: "CVE-2026-20002",
+          vulnerability: {
+            severity_label: "CRITICAL",
+            cvss_score: 9.8,
+            known_exploited: true,
+            fixed_versions: ["2.0.1"],
+          },
+          code_impact: [
+            {
+              finding_id: "f-1",
+              repository_name: "acme/payments-api",
+              package_name: "example-lib",
+              observed_version: "2.0.0",
+              fixed_version: "2.0.1",
+            },
+          ],
+          security_alerts: [],
+          containers_and_sboms: { container_images: [], sbom_attachments: [] },
+          cloud_runtime: [],
+          blast_radius: [],
+          missing_bridges: [],
+          summary: {
+            code_repos_count: 1,
+            alerts_count: 0,
+            container_images_count: 0,
+            sbom_attachments_count: 1,
+            cloud_findings_count: 2,
+            cloud_accounts: ["111122223333"],
+            toxic_hosts_count: 1,
+            correlates_code_and_cloud: true,
+          },
+        },
+      });
+    };
+
+    const client = new EshuClient({ baseUrl: "http://eshu.local:8080", fetchFn: mockFetch });
+    const config = { accountNames: { "111122223333": "prod-app" }, orgLabel: "Acme" };
+
+    const first = await filterBulletinFeed(client, {
+      feedFile: feedPath,
+      stateFile: statePath,
+      updateState: true,
+    });
+    assert.equal(first.dropped_irrelevant, 1);
+    assert.equal(first.matched.length, 1);
+    assert.equal(first.matched[0].bulletin.id, "B-2");
+
+    const batch = formatFilterFeedSlackBatch(first, config);
+    assert.equal(batch.length, 1);
+    const rendered = JSON.stringify(batch[0]);
+    assert.match(rendered, /prod-app/);
+    assert.match(rendered, /payments-api/);
+    assert.match(rendered, /Affecting Acme/);
+
+    const second = await filterBulletinFeed(client, {
+      feedFile: feedPath,
+      stateFile: statePath,
+      updateState: true,
+    });
+    assert.equal(second.skipped_seen, 2);
+    assert.equal(second.matched.length, 0);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("does not mark bulletin as seen when CVE correlation fails transiently, and retries cleanly", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eshu-auto-retry-"));
+    const feedPath = path.join(tmpDir, "feed.xml");
+    const statePath = path.join(tmpDir, "state.json");
+    fs.writeFileSync(
+      feedPath,
+      `<rss><channel>
+        <item><title>Impacting (CVE-2026-20002)</title><guid>B-RETRY</guid><description>CVE-2026-20002</description></item>
+      </channel></rss>`,
+      "utf8",
+    );
+
+    let failNext = true;
+    const client = new EshuClient({
+      baseUrl: "http://eshu.local:8080",
+      fetchFn: async () => {
+        if (failNext) {
+          return jsonResponse({ error: "transient_outage" }, 503);
+        }
+        return jsonResponse({
+          data: {
+            cve_id: "CVE-2026-20002",
+            vulnerability: { severity_label: "CRITICAL", cvss_score: 9.8, known_exploited: true },
+            code_impact: [{ finding_id: "f1", repository_name: "acme/api" }],
+            security_alerts: [],
+            containers_and_sboms: { container_images: [], sbom_attachments: [] },
+            cloud_runtime: [],
+            blast_radius: [],
+            missing_bridges: [],
+            summary: {
+              code_repos_count: 1,
+              alerts_count: 0,
+              container_images_count: 0,
+              sbom_attachments_count: 0,
+              cloud_findings_count: 0,
+              cloud_accounts: [],
+              toxic_hosts_count: 0,
+              correlates_code_and_cloud: false,
+            },
+          },
+        });
+      },
+    });
+
+    const first = await filterBulletinFeed(client, {
+      feedFile: feedPath,
+      stateFile: statePath,
+      updateState: true,
+    });
+    assert.equal(first.matched.length, 0);
+    assert.equal(first.dropped_irrelevant, 0);
+    assert.equal(first.warnings.length, 1);
+    assert.deepEqual(loadAlertState(statePath).seen_bulletin_ids, []);
+
+    failNext = false;
+    const second = await filterBulletinFeed(client, {
+      feedFile: feedPath,
+      stateFile: statePath,
+      updateState: true,
+    });
+    assert.equal(second.skipped_seen, 0);
+    assert.equal(second.matched.length, 1);
+    assert.deepEqual(loadAlertState(statePath).seen_bulletin_ids, ["B-RETRY"]);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("loadAlertState throws clearly on corrupt JSON instead of resetting silently", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eshu-auto-corrupt-"));
+    const statePath = path.join(tmpDir, "state.json");
+    fs.writeFileSync(statePath, "{not valid json", "utf8");
+    assert.throws(() => loadAlertState(statePath), /Corrupt state file/);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+});
+
+describe("buildDailyVulnerabilityDigest + EC2 name hydration + sinks", () => {
+  test("hydrates EC2 display names, falls back to MCP, formats Slack & delivers webhooks", async () => {
+    const now = new Date("2026-12-15T12:00:00Z");
+    const config = {
+      accountNames: { "111122223333": "prod-app", "444455556666": "data-prod" },
+      githubOrg: "acme",
+      orgLabel: "Acme",
+    };
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.includes("/api/v0/security/posture")) {
+        return jsonResponse({
+          data: {
+            cloud_findings: {
+              available: true,
+              total_findings: 500,
+              by_severity: { CRITICAL: 50, HIGH: 120 },
+              exploit_available: 12,
+              fix_available: 400,
+            },
+            toxic_hosts: { available: true, unique_hosts: 5, by_severity: { critical: 2 } },
+            collector_readiness: { available: true, live: 19, total: 20, degraded: 1 },
+          },
+        });
+      }
+      if (url.includes("/api/v0/security/findings")) {
+        return jsonResponse({
+          data: {
+            findings: [
+              {
+                uid: "f1",
+                source_service: "inspector2",
+                account_id: "111122223333",
+                region: "us-east-1",
+                finding_id: "arn:1",
+                severity_label: "CRITICAL",
+                cve_id: "CVE-2026-20002",
+                title: "CVE-2026-20002 - tomcat-embed-core",
+                exploit_available: true,
+                fix_available: true,
+                first_seen_at: "2026-12-15T09:00:00Z",
+                affected_resources: [
+                  {
+                    resource_id: "i-0abc123456789def0",
+                    resource_arn: "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc123456789def0",
+                  },
+                ],
+              },
+              {
+                uid: "f2",
+                source_service: "inspector2",
+                account_id: "111122223333",
+                region: "us-east-1",
+                finding_id: "arn:2",
+                severity_label: "CRITICAL",
+                cve_id: "CVE-2026-20002",
+                title: "CVE-2026-20002 - tomcat-embed-core",
+                exploit_available: true,
+                fix_available: true,
+                first_seen_at: "2026-12-15T06:00:00Z",
+                affected_resources: [
+                  {
+                    resource_id: "i-0abc123456789def0",
+                    resource_arn: "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc123456789def0",
+                  },
+                ],
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("/api/v0/ownership/resolve")) {
+        return jsonResponse({
+          data: {
+            results: [
+              {
+                selector: "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc123456789def0",
+                status: "resolved",
+                resource: {
+                  arn: "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc123456789def0",
+                  resource_id: "i-0abc123456789def0",
+                  name: "payments-worker-prod",
+                },
+                repository: { repo_slug: "acme/payments-worker" },
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("/api/v0/supply-chain/impact/findings")) {
+        return jsonResponse({ error: "not_mounted" }, 404);
+      }
+      if (url.includes("/mcp/message")) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { params?: { name?: string } };
+        if (body.params?.name === "list_supply_chain_impact_findings") {
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              content: [
+                {
+                  type: "resource",
+                  resource: {
+                    text: JSON.stringify({
+                      data: {
+                        findings: [
+                          {
+                            finding_id: "sc-1",
+                            cve_id: "CVE-2026-30003",
+                            repository_name: "acme/checkout-api",
+                            ecosystem: "npm",
+                            package_name: "lodash",
+                            observed_version: "4.17.20",
+                            fixed_version: "4.17.21",
+                            cvss_score: 9.1,
+                            known_exploited: true,
+                            epss_probability: "0.85",
+                            priority_score: 100,
+                            priority_bucket: "critical",
+                          },
+                        ],
+                      },
+                    }),
+                  },
+                },
+              ],
+            },
+          });
+        }
+      }
+      if (url.includes("/api/v0/security/cve/CVE-2026-20002/correlation")) {
+        return jsonResponse({
+          data: {
+            cve_id: "CVE-2026-20002",
+            vulnerability: { known_exploited: true },
+            code_impact: [{ finding_id: "x", repository_name: "acme/payments-worker" }],
+            security_alerts: [],
+            containers_and_sboms: { container_images: [], sbom_attachments: [] },
+            cloud_runtime: [],
+            blast_radius: [],
+            missing_bridges: [],
+            summary: {
+              code_repos_count: 1,
+              alerts_count: 0,
+              container_images_count: 0,
+              sbom_attachments_count: 0,
+              cloud_findings_count: 1,
+              cloud_accounts: ["111122223333"],
+              toxic_hosts_count: 2,
+              correlates_code_and_cloud: true,
+            },
+          },
+        });
+      }
+      if (url.includes("/api/v0/security/remediation/top-actions")) {
+        return jsonResponse({
+          data: {
+            actions: [
+              {
+                rank: 1,
+                action_id: "dep:1",
+                category: "dependency_upgrade",
+                title: "Upgrade tomcat-embed-core",
+                score: 250,
+                affected_code_repos: 1,
+                affected_cloud_findings: 3,
+                affected_toxic_hosts: 2,
+              },
+            ],
+          },
+        });
+      }
+      if (url.includes("/api/v0/security/remediation/progress")) {
+        return jsonResponse({
+          data: {
+            unticketed_exposures: [
+              {
+                account_id: "444455556666",
+                resource_id: "arn:aws:ecr:us-east-1:444455556666:repository/analytics/runner",
+                critical_count: 42,
+                high_count: 80,
+              },
+            ],
+          },
+        });
+      }
+      return jsonResponse({ error: "unexpected" }, 500);
+    };
+
+    const client = new EshuClient({ baseUrl: "http://eshu.local:8080", fetchFn: mockFetch });
+    const digest = await buildDailyVulnerabilityDigest(client, { config, now, windowHours: 24 });
+
+    assert.equal(digest.source, "mixed");
+    assert.equal(digest.new_cloud_cves.length, 1);
+    assert.equal(digest.new_cloud_cves[0].first_seen_at, "2026-12-15T06:00:00Z");
+    assert.equal(digest.new_cloud_cves[0].resources[0].display_name, "payments-worker-prod");
+    assert.equal(digest.new_cloud_cves[0].resources[0].owning_repo, "acme/payments-worker");
+    assert.equal(digest.new_cloud_cves[0].toxic_hosts_count, 2);
+
+    const slack = formatDailyDigestSlack(digest, config);
+    const rendered = JSON.stringify(slack);
+    assert.match(rendered, /\*payments-worker-prod\* \(`i-0abc123456789def0`\)/);
+    assert.match(rendered, /prod-app/);
+    assert.match(rendered, /data-prod/);
+    assert.match(rendered, /ecr\/analytics\/runner/);
+    assert.equal(slack.attachments?.[0]?.color, "#D92D20");
+
+    // Verify all 3 sinks
+    let seenWebhook = "";
+    await postSlackWebhook(
+      "https://hooks.slack.com/services/TEXAMPLE/BEXAMPLE/EXAMPLETOKEN",
+      slack,
+      async (_u, init) => {
+        seenWebhook = String(init?.body ?? "");
+        return jsonResponse({ ok: true });
+      },
+    );
+    assert.ok(seenWebhook.includes("payments-worker-prod"));
+
+    const botRes = await postSlackBotMessage("xoxb-test", "C0123", slack, async () =>
+      jsonResponse({ ok: true, ts: "1700000000.000100", channel: "C0123" }),
+    );
+    assert.equal(botRes.channel, "C0123");
+
+    let genericAuth = "";
+    await postJsonWebhook(
+      "https://hooks.example.com/eshu",
+      { event: "eshu.security.digest" },
+      {
+        bearerToken: "secret-123",
+        fetchFn: async (_u, init) => {
+          genericAuth = String((init?.headers as Record<string, string>)?.Authorization ?? "");
+          return jsonResponse({ ok: true });
+        },
+      },
+    );
+    assert.equal(genericAuth, "Bearer secret-123");
+
+    await assert.rejects(
+      () =>
+        postJsonWebhook(
+          "http://insecure.example.com/hook",
+          { ok: true },
+          { bearerToken: "secret-123" },
+        ),
+      /Refusing to send Bearer token over plaintext http/,
+    );
+    await assert.rejects(
+      () => postSlackWebhook("http://hooks.slack.com/services/TEXAMPLE/BEXAMPLE/EXAMPLETOKEN", slack),
+      /must use https/,
+    );
+  });
+
+  test("reports source=none when every Eshu call fails and warns when resource hydration fails", async () => {
+    const failingClient = new EshuClient({
+      baseUrl: "http://eshu.local:8080",
+      fetchFn: async () => jsonResponse({ error: "down" }, 503),
+    });
+    const downDigest = await buildDailyVulnerabilityDigest(failingClient, {
+      now: new Date("2026-12-15T12:00:00Z"),
+    });
+    assert.equal(downDigest.source, "none");
+    assert.ok(downDigest.warnings.length >= 3);
+
+    const hydrationFailClient = new EshuClient({
+      baseUrl: "http://eshu.local:8080",
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.includes("/api/v0/security/findings")) {
+          return jsonResponse({
+            data: {
+              findings: [
+                {
+                  uid: "f1",
+                  source_service: "inspector2",
+                  account_id: "111122223333",
+                  region: "us-east-1",
+                  finding_id: "arn:1",
+                  severity_label: "CRITICAL",
+                  cve_id: "CVE-2026-20002",
+                  first_seen_at: "2026-12-15T11:00:00Z",
+                  affected_resources: [{ resource_id: "i-123" }],
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ error: "unavailable" }, 503);
+      },
+    });
+    const hydrationDigest = await buildDailyVulnerabilityDigest(hydrationFailClient, {
+      now: new Date("2026-12-15T12:00:00Z"),
+      enrichTopCves: 0,
+    });
+    assert.ok(
+      hydrationDigest.warnings.some((w) => w.includes("resource name hydration unavailable")),
+    );
+  });
+});
+
+describe("Slack slash-command bot & CLI", () => {
+  test("verifies Slack HMAC-SHA256 signatures and rejects stale timestamps", () => {
+    const secret = "test-signing-secret";
+    const body = "command=%2Feshu&text=cve+CVE-2026-20002";
+    const ts = "1700000000";
+    const sig = `v0=${crypto.createHmac("sha256", secret).update(`v0:${ts}:${body}`).digest("hex")}`;
+
+    assert.equal(
+      verifySlackSignature({
+        signingSecret: secret,
+        timestampHeader: ts,
+        signatureHeader: sig,
+        rawBody: body,
+        nowEpochSeconds: 1700000050,
+      }),
+      true,
+    );
+    assert.equal(
+      verifySlackSignature({
+        signingSecret: secret,
+        timestampHeader: ts,
+        signatureHeader: sig,
+        rawBody: body,
+        nowEpochSeconds: 1700000500, // > 300s drift -> rejected
+      }),
+      false,
+    );
+    assert.equal(
+      verifySlackSignature({
+        signingSecret: secret,
+        timestampHeader: ts,
+        signatureHeader: "v0=deadbeef",
+        rawBody: body,
+        nowEpochSeconds: 1700000050,
+      }),
+      false,
+    );
+  });
+
+  test("executes /eshu help and /eshu cve slash commands", async () => {
+    const client = new EshuClient({
+      baseUrl: "http://eshu.local:8080",
+      fetchFn: async () =>
+        jsonResponse({
+          data: {
+            cve_id: "CVE-2026-10001",
+            vulnerability: { severity_label: "HIGH", cvss_score: 7.5 },
+            code_impact: [],
+            security_alerts: [],
+            containers_and_sboms: { container_images: [], sbom_attachments: [] },
+            cloud_runtime: [],
+            blast_radius: [],
+            missing_bridges: [],
+            summary: {
+              code_repos_count: 0,
+              alerts_count: 0,
+              container_images_count: 0,
+              sbom_attachments_count: 0,
+              cloud_findings_count: 0,
+              cloud_accounts: [],
+              toxic_hosts_count: 0,
+              correlates_code_and_cloud: false,
+            },
+          },
+        }),
+    });
+
+    const help = await executeSlashCommand("help", client);
+    assert.match(help.text, /\/eshu cve/);
+
+    const cve = await executeSlashCommand("cve CVE-2026-10001", client);
+    assert.match(cve.text, /no observed impact/i);
+    assert.equal(formatCveCorrelationSlack({
+      cve_id: "CVE-2026-10001",
+      code_impact: [],
+      security_alerts: [],
+      containers_and_sboms: { container_images: [], sbom_attachments: [] },
+      cloud_runtime: [],
+      blast_radius: [],
+      missing_bridges: [],
+      summary: {
+        code_repos_count: 0,
+        alerts_count: 0,
+        container_images_count: 0,
+        sbom_attachments_count: 0,
+        cloud_findings_count: 0,
+        cloud_accounts: [],
+        toxic_hosts_count: 0,
+        correlates_code_and_cloud: false,
+      },
+    }).attachments?.[0]?.color, "#12B76A");
+  });
+
+  test("CLI help and bot argument validation work cleanly", async () => {
+    let out = "";
+    const code = await run(["--help"], { stdout: (s) => (out += s), stderr: () => {} });
+    assert.equal(code, 0);
+    assert.match(out, /eshu-automations/);
+
+    let err = "";
+    const badPort = await run(["bot", "slack", "--port", "not-a-port"], {
+      stdout: () => {},
+      stderr: (s) => (err += s),
+    });
+    assert.equal(badPort, 2);
+    assert.match(err, /--port/);
+
+    let cveErr = "";
+    const badCve = await run(["security", "correlate", "not-a-cve", "--eshu-url", "http://eshu.local:8080"], {
+      stdout: () => {},
+      stderr: (s) => (cveErr += s),
+    });
+    assert.equal(badCve, 2);
+    assert.match(cveErr, /invalid CVE identifier/i);
+
+    // Verify /readyz fails closed (503) when Eshu is not configured, while /healthz returns 200,
+    // and sync slash-command Eshu failure returns HTTP 200 ephemeral error instead of hanging.
+    const unconfiguredClient = new EshuClient({ baseUrl: "" });
+    const secret = "test-secret";
+    const server = createSlackBotServer({
+      client: unconfiguredClient,
+      signingSecret: secret,
+      logger: { info: () => {}, error: () => {} },
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === "object");
+      const health = await fetch(`http://127.0.0.1:${addr.port}/healthz`);
+      assert.equal(health.status, 200);
+      const ready = await fetch(`http://127.0.0.1:${addr.port}/readyz`);
+      assert.equal(ready.status, 503);
+
+      const body = "command=%2Feshu&text=cve+CVE-2026-20002";
+      const ts = String(Math.floor(Date.now() / 1000));
+      const sig = `v0=${crypto.createHmac("sha256", secret).update(`v0:${ts}:${body}`).digest("hex")}`;
+      const cmdRes = await fetch(`http://127.0.0.1:${addr.port}/slack/commands`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "x-slack-request-timestamp": ts,
+          "x-slack-signature": sig,
+        },
+        body,
+      });
+      assert.equal(cmdRes.status, 200);
+      const cmdJson = (await cmdRes.json()) as { response_type?: string; text?: string };
+      assert.equal(cmdJson.response_type, "ephemeral");
+      assert.match(cmdJson.text ?? "", /Eshu query failed/);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

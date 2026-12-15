@@ -1,0 +1,93 @@
+# Optional Deployment + Service for the interactive `/eshu` Slack slash-command bot.
+# Expose `/slack/commands` behind your ingress/gateway and point your Slack App's
+# Slash Command Request URL to `https://<your-host>/slack/commands`.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: eshu-slack-bot
+  namespace: eshu
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: eshu-slack-bot
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: eshu-slack-bot
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: slack-bot
+          # Pin to an immutable release tag or @sha256 digest in production
+          image: ghcr.io/eshu-hq/eshu-automations:main
+          imagePullPolicy: Always
+          args:
+            - "bot"
+            - "slack"
+            - "--port"
+            - "3000"
+            - "--account-map"
+            - "/etc/eshu-automations/account-map.json"
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: ESHU_URL
+              value: "http://eshu-api.eshu.svc.cluster.local:8080"
+            - name: ESHU_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: eshu-automations-secrets
+                  key: eshu-api-token
+            - name: SLACK_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: eshu-automations-secrets
+                  key: slack-signing-secret
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          volumeMounts:
+            - name: config
+              mountPath: /etc/eshu-automations
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+      volumes:
+        - name: config
+          configMap:
+            name: eshu-automations-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: eshu-slack-bot
+  namespace: eshu
+spec:
+  selector:
+    app.kubernetes.io/name: eshu-slack-bot
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

@@ -1,0 +1,9 @@
+.git
+.github
+node_modules
+dist
+test
+deploy
+*.md
+.env*
+state.json
