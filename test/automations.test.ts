@@ -4,12 +4,15 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import {
   buildDailyVulnerabilityDigest,
+  commitWatchState,
   filterBulletinFeed,
+  watchNewExposures,
 } from "../src/automations/security/alerts";
 import {
   createSlackBotServer,
@@ -25,6 +28,7 @@ import {
   formatCveCorrelationSlack,
   formatDailyDigestSlack,
   formatFilterFeedSlackBatch,
+  formatSecurityWatchSlack,
   postSlackBotMessage,
   postSlackWebhook,
 } from "../src/sinks/slack";
@@ -727,6 +731,219 @@ describe("Slack slash-command bot & CLI", () => {
       const cmdJson = (await cmdRes.json()) as { response_type?: string; text?: string };
       assert.equal(cmdJson.response_type, "ephemeral");
       assert.match(cmdJson.text ?? "", /Eshu query failed/);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
+
+describe("Eshu-native security watch deduplication", () => {
+  test("alerts once per exposure, stays silent on repeat runs, and alerts when CVE spreads to a new resource", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eshu-watch-test-"));
+    const stateFile = path.join(tmpDir, "watch-state.json");
+    const now = new Date("2026-12-15T18:00:00Z");
+
+    let cloudFindings = [
+      {
+        finding_id: "f-1",
+        account_id: "111122223333",
+        source_service: "inspector2",
+        severity_label: "CRITICAL",
+        status: "ACTIVE",
+        cve_id: "CVE-2026-50001",
+        title: "CVE-2026-50001 - openssl",
+        exploit_available: true,
+        fix_available: true,
+        first_seen_at: "2026-12-15T17:00:00Z",
+        affected_resources: [
+          {
+            resource_id: "i-001",
+            resource_arn: "arn:aws:ec2:us-east-1:111122223333:instance/i-001",
+          },
+        ],
+      },
+    ];
+
+    const kevFindings = [
+      {
+        finding_id: "sc-kev-1",
+        cve_id: "CVE-2026-60001",
+        severity: "critical",
+        cvss_score: 9.8,
+        known_exploited: true,
+        repository_name: "acme/payments-api",
+        ecosystem: "npm",
+        package_name: "lodash",
+        observed_version: "4.17.20",
+        fixed_version: "4.17.21",
+      },
+    ];
+
+    const reachableFindings = [
+      // Duplicate of sc-kev-1 -> must not be duplicated into reachable section
+      kevFindings[0],
+      {
+        finding_id: "sc-reach-2",
+        cve_id: "CVE-2026-60002",
+        severity: "critical",
+        cvss_score: 9.1,
+        known_exploited: false,
+        repository_name: "acme/checkout-web",
+        ecosystem: "npm",
+        package_name: "express",
+        observed_version: "4.18.0",
+        fixed_version: "4.21.0",
+      },
+    ];
+
+    const client = new EshuClient({
+      baseUrl: "http://eshu.local:8080",
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.includes("/api/v0/security/findings")) {
+          return jsonResponse({ data: { findings: cloudFindings } });
+        }
+        if (url.includes("/api/v0/supply-chain/impact/findings") && url.includes("kev=true")) {
+          return jsonResponse({ data: { findings: kevFindings } });
+        }
+        if (
+          url.includes("/api/v0/supply-chain/impact/findings") &&
+          url.includes("reachability=reachable")
+        ) {
+          return jsonResponse({ data: { findings: reachableFindings } });
+        }
+        if (url.includes("/api/v0/security/cve/")) {
+          return jsonResponse({
+            data: {
+              cve_id: "CVE-2026-50001",
+              vulnerability: { known_exploited: true },
+              code_impact: [],
+              security_alerts: [],
+              containers_and_sboms: { container_images: [], sbom_attachments: [] },
+              cloud_runtime: [],
+              blast_radius: [],
+              missing_bridges: [],
+              summary: {
+                code_repos_count: 0,
+                alerts_count: 0,
+                container_images_count: 0,
+                sbom_attachments_count: 0,
+                cloud_findings_count: 1,
+                cloud_accounts: ["111122223333"],
+                toxic_hosts_count: 1,
+                correlates_code_and_cloud: false,
+              },
+            },
+          });
+        }
+        if (url.includes("/api/v0/ownership/resolve")) {
+          return jsonResponse({
+            data: {
+              results: [
+                {
+                  selector: "arn:aws:ec2:us-east-1:111122223333:instance/i-001",
+                  status: "resolved",
+                  resource: { resource_id: "i-001", name: "web-prod-01" },
+                },
+                {
+                  selector: "arn:aws:ec2:us-east-1:111122223333:instance/i-002",
+                  status: "resolved",
+                  resource: { resource_id: "i-002", name: "web-prod-02" },
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    const cfg = { accountNames: { "111122223333": "prod" }, githubOrg: "acme", orgLabel: "Acme" };
+
+    // Run 1: all 3 net-new exposures emitted; state file NOT touched until commitWatchState
+    const run1 = await watchNewExposures(client, { config: cfg, stateFile, now });
+    assert.equal(run1.result.new_cloud_cves.length, 1);
+    assert.equal(run1.result.new_cloud_cves[0].resources[0].display_name, "web-prod-01");
+    assert.equal(run1.result.new_kev_code_findings.length, 1);
+    assert.equal(run1.result.new_reachable_critical_findings.length, 1);
+    assert.equal(run1.result.total_new_exposures, 3);
+    assert.equal(fs.existsSync(stateFile), false, "state must not be saved before commit");
+
+    const payload1 = formatSecurityWatchSlack(run1.result, cfg);
+    assert.ok(payload1);
+    const json1 = JSON.stringify(payload1);
+    assert.match(json1, /web-prod-01/);
+    assert.match(json1, /CVE-2026-50001/);
+    assert.match(json1, /CVE-2026-60001/);
+    assert.match(json1, /CVE-2026-60002/);
+
+    // Simulate successful Slack delivery -> commit state
+    commitWatchState(stateFile, run1.pending_seen_ids);
+    assert.equal(loadAlertState(stateFile).seen_finding_ids.length, 3);
+
+    // Run 2: identical Eshu data -> 0 new exposures, null Slack payload (complete silence!)
+    const run2 = await watchNewExposures(client, { config: cfg, stateFile, now });
+    assert.equal(run2.result.total_new_exposures, 0);
+    assert.equal(run2.result.suppressed_seen_cloud_count, 1);
+    assert.equal(run2.result.suppressed_seen_code_count, 2);
+    assert.equal(formatSecurityWatchSlack(run2.result, cfg), null);
+
+    // Run 3: same CVE spreads to a NEW host i-002 -> ONLY i-002 triggers a fresh alert!
+    cloudFindings = [
+      ...cloudFindings,
+      {
+        finding_id: "f-2",
+        account_id: "111122223333",
+        source_service: "inspector2",
+        severity_label: "CRITICAL",
+        status: "ACTIVE",
+        cve_id: "CVE-2026-50001",
+        title: "CVE-2026-50001 - openssl",
+        exploit_available: true,
+        fix_available: true,
+        first_seen_at: "2026-12-15T17:30:00Z",
+        affected_resources: [
+          {
+            resource_id: "i-002",
+            resource_arn: "arn:aws:ec2:us-east-1:111122223333:instance/i-002",
+          },
+        ],
+      },
+    ];
+    const run3 = await watchNewExposures(client, { config: cfg, stateFile, now });
+    assert.equal(run3.result.total_new_exposures, 1);
+    assert.equal(run3.result.new_cloud_cves.length, 1);
+    assert.deepEqual(run3.result.new_cloud_cves[0].resource_ids, ["i-002"]);
+    assert.equal(run3.result.new_cloud_cves[0].resources[0].display_name, "web-prod-02");
+    assert.equal(run3.result.new_kev_code_findings.length, 0);
+    assert.equal(run3.result.new_reachable_critical_findings.length, 0);
+    assert.equal(run3.result.suppressed_seen_cloud_count, 1);
+
+    const payload3 = formatSecurityWatchSlack(run3.result, cfg);
+    assert.ok(payload3);
+    assert.match(JSON.stringify(payload3), /web-prod-02/);
+    assert.doesNotMatch(JSON.stringify(payload3), /web-prod-01/);
+
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  test("security watch CLI exits non-zero when all Eshu queries fail instead of claiming no new exposures", async () => {
+    const server = http.createServer((_req, res) => {
+      res.statusCode = 503;
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ error: "unavailable" }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === "object");
+      let err = "";
+      const code = await run(
+        ["security", "watch", "--eshu-url", `http://127.0.0.1:${addr.port}`, "--dry-run"],
+        { stdout: () => {}, stderr: (s) => (err += s) },
+      );
+      assert.equal(code, 1);
+      assert.match(err, /all Eshu security watch queries failed/i);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
