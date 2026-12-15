@@ -70,13 +70,13 @@ npx eshu-automations security watch \
   --state-file ./watch-state.json
 ```
 
-### 3. Smart CVE Bulletin Filter (Optional — Replaces Noisy RSS Feeds)
+### 3. Smart External Bulletin Filter (Optional — Bring Your Own RSS/Atom/JSON Feed)
 
-Polls AWS Security Bulletins RSS (or CISA KEV JSON / any RSS/Atom feed), correlates every CVE against Eshu (`GET /api/v0/security/cve/{cve_id}/correlation`), silently drops zero-impact bulletins, and alerts only when your repositories, images, or cloud resources are affected:
+If you still subscribe to a custom vendor security RSS/Atom/JSON feed outside Eshu's native NVD/OSV/GHSA/KEV collectors, `filter-feed` correlates every mentioned CVE against Eshu (`GET /api/v0/security/cve/{cve_id}/correlation`), silently drops zero-impact bulletins, and alerts only when your repositories, images, or cloud resources are affected:
 
 ```bash
 npx eshu-automations security filter-feed \
-  --feed-url https://aws.amazon.com/security/security-bulletins/rss/feed/ \
+  --feed-url https://advisories.example.com/security.rss \
   --state-file ./state.json
 ```
 

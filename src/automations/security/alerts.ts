@@ -19,9 +19,6 @@ import type {
   SecurityWatchResult,
 } from "./types";
 
-export const DEFAULT_AWS_BULLETINS_RSS =
-  "https://aws.amazon.com/security/security-bulletins/rss/feed/";
-
 export function hasObservedImpact(corr: EshuCveCorrelation): boolean {
   const s = corr.summary;
   return (
@@ -481,7 +478,10 @@ export async function filterBulletinFeed(
     feedSource = opts.feedFile;
     rawFeed = fs.readFileSync(opts.feedFile, "utf8");
   } else {
-    feedSource = opts.feedUrl ?? DEFAULT_AWS_BULLETINS_RSS;
+    if (!opts.feedUrl?.trim()) {
+      throw new Error("filter-feed requires --feed-url <url> or --feed-file <path>");
+    }
+    feedSource = opts.feedUrl.trim();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {

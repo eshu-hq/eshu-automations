@@ -6,7 +6,6 @@ import path from "node:path";
 import {
   buildDailyVulnerabilityDigest,
   commitWatchState,
-  DEFAULT_AWS_BULLETINS_RSS,
   filterBulletinFeed,
   hasObservedImpact,
   watchNewExposures,
@@ -105,7 +104,7 @@ Watch options:
   --account-id / --accounts / --environment / --exclude-repos / --exclude-repo-prefix
 
 Filter-feed options:
-  --feed-url <url>            RSS/Atom/JSON feed URL (default: ${DEFAULT_AWS_BULLETINS_RSS})
+  --feed-url <url>            RSS/Atom/JSON feed URL (required unless --feed-file is set)
   --feed-file <path>          Read bulletin feed from a local file
   --max-items <n>             Maximum feed items to inspect (default: 30)
   --state-file <path>         JSON file tracking already-processed bulletin IDs`;
@@ -447,6 +446,10 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
   }
 
   if (sub === "filter-feed") {
+    if (!feedUrl && !feedFile) {
+      io.stderr("Error: filter-feed requires --feed-url <url> or --feed-file <path>\n");
+      return 2;
+    }
     const result = await filterBulletinFeed(client, {
       feedUrl,
       feedFile,
