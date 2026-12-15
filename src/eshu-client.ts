@@ -253,6 +253,14 @@ export interface EshuResolvedResourceOwner {
   selector: string;
   status: string;
   reason?: string;
+  repo_slug?: string;
+  repository_id?: string;
+  repository_name?: string;
+  has_codeowners?: boolean;
+  effective_owner?: {
+    owner_ref?: string;
+    source?: string;
+  };
   resource?: {
     uid?: string;
     arn?: string;
@@ -268,6 +276,21 @@ export interface EshuResolvedResourceOwner {
     repo_slug?: string;
   };
   default_codeowners?: string[];
+}
+
+export interface EshuFileContentSearchHit {
+  repo_id?: string;
+  relative_path?: string;
+  match_line?: number;
+  match_snippet?: string;
+  commit_sha?: string;
+  language?: string;
+}
+
+export interface EshuFileContentSearchResponse {
+  results: EshuFileContentSearchHit[];
+  count?: number;
+  truncated?: boolean;
 }
 
 export interface EshuResolveResourceOwnersResponse {
@@ -769,8 +792,8 @@ export class EshuClient {
   }
 
   /**
-   * Batch-resolves 1..100 cloud resource selectors (ARNs or UIDs) to hydrate
-   * human-readable resource names (e.g. EC2 Name tag) and owning repositories.
+   * Batch-resolves 1..100 cloud resource or repository selectors (ARNs, UIDs,
+   * repo slugs) to hydrate display names, owning repositories, and CODEOWNERS.
    */
   public async resolveResourceOwners(
     resources: string[],
@@ -789,6 +812,30 @@ export class EshuClient {
       { resources: unique },
       "resolve_resource_owners",
       { resources: unique },
+    );
+  }
+
+  /**
+   * Searches indexed file content within a repository to pinpoint the exact
+   * relative file path, line number, and commit SHA where a package or symbol lives.
+   */
+  public async searchFileContent(opts: {
+    repoId: string;
+    pattern: string;
+    limit?: number;
+  }): Promise<EshuApiEnvelope<EshuFileContentSearchResponse>> {
+    const body = {
+      repo_id: opts.repoId,
+      pattern: opts.pattern,
+      limit: Math.max(1, Math.min(50, opts.limit ?? 5)),
+    };
+    return this.callRestOrMcp<EshuFileContentSearchResponse>(
+      "POST",
+      "/api/v0/content/files/search",
+      new URLSearchParams(),
+      body,
+      "search_file_content",
+      body,
     );
   }
 }

@@ -3,7 +3,9 @@
 
 import { formatAccount, type AutomationConfig } from "../config";
 import type {
+  CodeLocationRef,
   DailyVulnerabilityDigest,
+  EnrichedSupplyChainFinding,
   FilterFeedResult,
   HydratedCloudResourceRef,
   MatchedBulletin,
@@ -105,12 +107,62 @@ function formatShortResource(resourceId: string): string {
   return resourceId;
 }
 
-function formatHydratedResource(r: HydratedCloudResourceRef): string {
-  const shortId = formatShortResource(r.resource_id);
-  if (r.display_name) {
-    return `*${escapeMrkdwn(r.display_name)}* (\`${escapeMrkdwn(shortId)}\`)`;
+function formatCodeownersSuffix(codeowners?: string[], maxShown = 2): string {
+  if (!codeowners || codeowners.length === 0) return "";
+  const shown = codeowners
+    .slice(0, maxShown)
+    .map((o) => `\`${escapeMrkdwn(o)}\``)
+    .join(", ");
+  const extra = codeowners.length > maxShown ? ` +${codeowners.length - maxShown}` : "";
+  return ` (${shown}${extra})`;
+}
+
+function formatCodeLocationLink(loc?: CodeLocationRef): string {
+  if (!loc?.relative_path) return "";
+  const label = `${loc.relative_path}${loc.line ? `:${loc.line}` : ""}`;
+  if (loc.url) {
+    return ` · <${loc.url}|\`${escapeMrkdwn(label)}\`>`;
   }
-  return `\`${escapeMrkdwn(shortId)}\``;
+  return ` · \`${escapeMrkdwn(label)}\``;
+}
+
+function formatHydratedResource(r: HydratedCloudResourceRef, githubOrg?: string): string {
+  const shortId = formatShortResource(r.resource_id);
+  const base = r.display_name
+    ? `*${escapeMrkdwn(r.display_name)}* (\`${escapeMrkdwn(shortId)}\`)`
+    : `\`${escapeMrkdwn(shortId)}\``;
+  if (r.owning_repo) {
+    return `${base} → ${formatRepoLink(r.owning_repo, githubOrg)}${formatCodeownersSuffix(r.codeowners)}`;
+  }
+  if (r.codeowners && r.codeowners.length > 0) {
+    return `${base}${formatCodeownersSuffix(r.codeowners)}`;
+  }
+  return base;
+}
+
+function formatEnrichedCodeFindingLine(
+  f: EnrichedSupplyChainFinding,
+  config: AutomationConfig,
+  badge?: string,
+): string {
+  const cve = escapeMrkdwn(f.cve_id ?? f.advisory_id ?? "UNKNOWN");
+  const badgeStr = badge ? ` \`${badge}\`` : "";
+  const repoLink = formatRepoLink(f.repository_name ?? f.repository_id, config.githubOrg);
+  const ownersStr = formatCodeownersSuffix(f.codeowners);
+  const pkg = escapeMrkdwn(
+    `${f.ecosystem ? `${f.ecosystem}:` : ""}${f.package_name ?? f.package_id ?? "pkg"}@${f.observed_version ?? "?"}`,
+  );
+  const fix = f.fixed_version ? ` → \`${escapeMrkdwn(f.fixed_version)}\`` : " _(no fix)_";
+  const cvss = typeof f.cvss_score === "number" ? `CVSS ${f.cvss_score}` : "";
+  const locStr = formatCodeLocationLink(f.code_location);
+  const k8s =
+    f.kubernetes_runtime_workload_refs && f.kubernetes_runtime_workload_refs.length > 0
+      ? ` · *K8s:* \`${f.kubernetes_runtime_workload_refs
+          .slice(0, 2)
+          .map((w) => `${w.cluster_id ?? "?"}/${w.namespace ?? "?"}/${w.name ?? w.workload_uid}`)
+          .join("`, `")}\``
+      : "";
+  return `• *${cve}*${badgeStr} (${cvss}${formatPct(f.epss_probability)}) — ${repoLink}${ownersStr} · \`${pkg}\`${fix}${locStr}${k8s}`;
 }
 
 function formatAccountList(
@@ -193,13 +245,19 @@ export function formatDailyDigestSlack(
         : `*${escapeMrkdwn(g.cve_id)}*`;
       const cleanTitle = stripDuplicateCvePrefix(g.title, g.cve_id);
       const acctStr = formatAccountList(g.accounts, config.accountNames);
-      const resList = g.resources.slice(0, 2).map(formatHydratedResource).join(", ");
+      const resList = g.resources
+        .slice(0, 2)
+        .map((r) => formatHydratedResource(r, config.githubOrg))
+        .join(", ");
       const resMore = g.resources.length > 2 ? ` +${g.resources.length - 2}` : "";
       const repoStr =
         g.code_repos.length > 0
           ? `\n    ↳ Code: ${g.code_repos
               .slice(0, 3)
-              .map((r) => formatRepoLink(r, config.githubOrg))
+              .map(
+                (r) =>
+                  `${formatRepoLink(r, config.githubOrg)}${formatCodeownersSuffix(g.repo_codeowners?.[r])}`,
+              )
               .join(", ")}`
           : "";
       return `• ${cveLink}${badgeStr} — ${escapeMrkdwn(cleanTitle)}\n    _${acctStr} · ${g.finding_count} finding(s) ·_ ${resList}${resMore}${repoStr}`;
@@ -231,23 +289,9 @@ export function formatDailyDigestSlack(
       },
     });
   } else {
-    const lines = digest.kev_code_findings.slice(0, 8).map((f) => {
-      const cve = escapeMrkdwn(f.cve_id ?? f.advisory_id ?? "UNKNOWN");
-      const repoLink = formatRepoLink(f.repository_name ?? f.repository_id, config.githubOrg);
-      const pkg = escapeMrkdwn(
-        `${f.ecosystem ? `${f.ecosystem}:` : ""}${f.package_name ?? f.package_id ?? "pkg"}@${f.observed_version ?? "?"}`,
-      );
-      const fix = f.fixed_version ? ` → \`${escapeMrkdwn(f.fixed_version)}\`` : " _(no fix)_";
-      const cvss = typeof f.cvss_score === "number" ? `CVSS ${f.cvss_score}` : "";
-      const k8s =
-        f.kubernetes_runtime_workload_refs && f.kubernetes_runtime_workload_refs.length > 0
-          ? ` · *K8s:* \`${f.kubernetes_runtime_workload_refs
-              .slice(0, 2)
-              .map((w) => `${w.cluster_id ?? "?"}/${w.namespace ?? "?"}/${w.name ?? w.workload_uid}`)
-              .join("`, `")}\``
-          : "";
-      return `• *${cve}* (${cvss}${formatPct(f.epss_probability)}) — ${repoLink} · \`${pkg}\`${fix}${k8s}`;
-    });
+    const lines = digest.kev_code_findings
+      .slice(0, 8)
+      .map((f) => formatEnrichedCodeFindingLine(f, config));
     blocks.push({
       type: "section",
       text: {
@@ -595,13 +639,19 @@ export function formatSecurityWatchSlack(
         : `*${escapeMrkdwn(g.cve_id)}*`;
       const cleanTitle = stripDuplicateCvePrefix(g.title, g.cve_id);
       const acctStr = formatAccountList(g.accounts, config.accountNames);
-      const resList = g.resources.slice(0, 2).map(formatHydratedResource).join(", ");
+      const resList = g.resources
+        .slice(0, 2)
+        .map((r) => formatHydratedResource(r, config.githubOrg))
+        .join(", ");
       const resMore = g.resources.length > 2 ? ` +${g.resources.length - 2}` : "";
       const repoStr =
         g.code_repos.length > 0
           ? `\n    ↳ Code: ${g.code_repos
               .slice(0, 3)
-              .map((r) => formatRepoLink(r, config.githubOrg))
+              .map(
+                (r) =>
+                  `${formatRepoLink(r, config.githubOrg)}${formatCodeownersSuffix(g.repo_codeowners?.[r])}`,
+              )
               .join(", ")}`
           : "";
       return `• ${cveLink}${badgeStr} — ${escapeMrkdwn(cleanTitle)}\n    _${acctStr} · ${g.finding_count} finding(s) ·_ ${resList}${resMore}${repoStr}`;
@@ -621,23 +671,9 @@ export function formatSecurityWatchSlack(
 
   if (watch.new_kev_code_findings.length > 0) {
     blocks.push({ type: "divider" });
-    const lines = watch.new_kev_code_findings.slice(0, 8).map((f) => {
-      const cve = escapeMrkdwn(f.cve_id ?? f.advisory_id ?? "UNKNOWN");
-      const repoLink = formatRepoLink(f.repository_name ?? f.repository_id, config.githubOrg);
-      const pkg = escapeMrkdwn(
-        `${f.ecosystem ? `${f.ecosystem}:` : ""}${f.package_name ?? f.package_id ?? "pkg"}@${f.observed_version ?? "?"}`,
-      );
-      const fix = f.fixed_version ? ` → \`${escapeMrkdwn(f.fixed_version)}\`` : " _(no fix)_";
-      const cvss = typeof f.cvss_score === "number" ? `CVSS ${f.cvss_score}` : "";
-      const k8s =
-        f.kubernetes_runtime_workload_refs && f.kubernetes_runtime_workload_refs.length > 0
-          ? ` · *K8s:* \`${f.kubernetes_runtime_workload_refs
-              .slice(0, 2)
-              .map((w) => `${w.cluster_id ?? "?"}/${w.namespace ?? "?"}/${w.name ?? w.workload_uid}`)
-              .join("`, `")}\``
-          : "";
-      return `• *${cve}* \`KEV\` (${cvss}${formatPct(f.epss_probability)}) — ${repoLink} · \`${pkg}\`${fix}${k8s}`;
-    });
+    const lines = watch.new_kev_code_findings
+      .slice(0, 8)
+      .map((f) => formatEnrichedCodeFindingLine(f, config, "KEV"));
     blocks.push({
       type: "section",
       text: {
@@ -653,23 +689,9 @@ export function formatSecurityWatchSlack(
 
   if (watch.new_reachable_critical_findings.length > 0) {
     blocks.push({ type: "divider" });
-    const lines = watch.new_reachable_critical_findings.slice(0, 8).map((f) => {
-      const cve = escapeMrkdwn(f.cve_id ?? f.advisory_id ?? "UNKNOWN");
-      const repoLink = formatRepoLink(f.repository_name ?? f.repository_id, config.githubOrg);
-      const pkg = escapeMrkdwn(
-        `${f.ecosystem ? `${f.ecosystem}:` : ""}${f.package_name ?? f.package_id ?? "pkg"}@${f.observed_version ?? "?"}`,
-      );
-      const fix = f.fixed_version ? ` → \`${escapeMrkdwn(f.fixed_version)}\`` : " _(no fix)_";
-      const cvss = typeof f.cvss_score === "number" ? `CVSS ${f.cvss_score}` : "";
-      const k8s =
-        f.kubernetes_runtime_workload_refs && f.kubernetes_runtime_workload_refs.length > 0
-          ? ` · *K8s:* \`${f.kubernetes_runtime_workload_refs
-              .slice(0, 2)
-              .map((w) => `${w.cluster_id ?? "?"}/${w.namespace ?? "?"}/${w.name ?? w.workload_uid}`)
-              .join("`, `")}\``
-          : "";
-      return `• *${cve}* \`REACHABLE\` (${cvss}${formatPct(f.epss_probability)}) — ${repoLink} · \`${pkg}\`${fix}${k8s}`;
-    });
+    const lines = watch.new_reachable_critical_findings
+      .slice(0, 8)
+      .map((f) => formatEnrichedCodeFindingLine(f, config, "REACHABLE"));
     blocks.push({
       type: "section",
       text: {

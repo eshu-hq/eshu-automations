@@ -10,6 +10,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import {
   buildDailyVulnerabilityDigest,
+  buildGitHubFileUrl,
   commitWatchState,
   filterBulletinFeed,
   watchNewExposures,
@@ -1028,5 +1029,207 @@ describe("Eshu-native security watch deduplication", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("enriches AWS resources with owning repo + CODEOWNERS and code findings with exact GitHub file:line permalinks", async () => {
+    assert.equal(
+      buildGitHubFileUrl(
+        "acme/payments-api",
+        "services/api/package.json",
+        undefined,
+        "42eaf146f28cc2e7845d924ec0e97f6b3e95add8",
+        42,
+      ),
+      "https://github.com/acme/payments-api/blob/42eaf146f28cc2e7845d924ec0e97f6b3e95add8/services/api/package.json#L42",
+    );
+    assert.equal(
+      buildGitHubFileUrl("payments-api", "composer.lock", "acme", "invalid-sha", 191),
+      "https://github.com/acme/payments-api/blob/HEAD/composer.lock#L191",
+    );
+
+    const now = new Date("2026-12-15T18:00:00Z");
+    const client = new EshuClient({
+      baseUrl: "http://eshu.local:8080",
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.includes("/api/v0/security/findings")) {
+          return jsonResponse({
+            data: {
+              findings: [
+                {
+                  finding_id: "f-cloud-1",
+                  account_id: "111122223333",
+                  source_service: "inspector2",
+                  severity_label: "CRITICAL",
+                  status: "ACTIVE",
+                  cve_id: "CVE-2026-77777",
+                  title: "CVE-2026-77777 - openssl",
+                  exploit_available: true,
+                  fix_available: true,
+                  first_seen_at: "2026-12-15T17:00:00Z",
+                  affected_resources: [
+                    {
+                      resource_id: "i-999",
+                      resource_arn: "arn:aws:ec2:us-east-1:111122223333:instance/i-999",
+                    },
+                  ],
+                },
+              ],
+            },
+          });
+        }
+        if (url.includes("/api/v0/supply-chain/impact/findings") && url.includes("kev=true")) {
+          return jsonResponse({
+            data: {
+              findings: [
+                {
+                  finding_id: "sc-kev-99",
+                  cve_id: "CVE-2026-88888",
+                  severity: "critical",
+                  cvss_score: 9.8,
+                  known_exploited: true,
+                  repository_id: "repository:r_123",
+                  repository_name: "acme/payments-api",
+                  ecosystem: "npm",
+                  package_name: "lodash",
+                  observed_version: "4.17.20",
+                  fixed_version: "4.17.21",
+                },
+              ],
+            },
+          });
+        }
+        if (url.includes("/api/v0/supply-chain/impact/findings")) {
+          return jsonResponse({ data: { findings: [] } });
+        }
+        if (url.includes("/api/v0/security/cve/")) {
+          return jsonResponse({
+            data: {
+              cve_id: "CVE-2026-77777",
+              vulnerability: { known_exploited: false },
+              code_impact: [
+                {
+                  finding_id: "ci-1",
+                  repository_name: "acme/billing-service",
+                },
+              ],
+              security_alerts: [
+                {
+                  provider: "github_dependabot",
+                  repository_name: "acme/legacy-worker",
+                  state: "open",
+                },
+              ],
+              containers_and_sboms: { container_images: [], sbom_attachments: [] },
+              cloud_runtime: [],
+              blast_radius: [],
+              missing_bridges: [],
+              summary: {
+                code_repos_count: 1,
+                alerts_count: 1,
+                container_images_count: 0,
+                sbom_attachments_count: 0,
+                cloud_findings_count: 1,
+                cloud_accounts: ["111122223333"],
+                toxic_hosts_count: 0,
+                correlates_code_and_cloud: true,
+              },
+            },
+          });
+        }
+        if (url.includes("/api/v0/ownership/resolve")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { resources?: string[] };
+          const results = (body.resources ?? []).map((sel) => {
+            if (sel.includes("i-999")) {
+              return {
+                selector: sel,
+                status: "resolved",
+                repo_slug: "acme/terraform-stack-payments",
+                default_codeowners: ["@acme/payments-platform"],
+                resource: { resource_id: "i-999", name: "payments-api-prod-1" },
+              };
+            }
+            if (sel === "acme/billing-service") {
+              return {
+                selector: sel,
+                status: "resolved",
+                repo_slug: "acme/billing-service",
+                default_codeowners: ["@acme/billing-eng"],
+              };
+            }
+            if (sel === "acme/legacy-worker") {
+              return {
+                selector: sel,
+                status: "resolved",
+                repo_slug: "acme/legacy-worker",
+                default_codeowners: ["@acme/worker-eng"],
+              };
+            }
+            return {
+              selector: sel,
+              status: "resolved",
+              repo_slug: "acme/payments-api",
+              default_codeowners: ["@acme/payments-eng"],
+            };
+          });
+          return jsonResponse({ data: { results } });
+        }
+        if (url.includes("/api/v0/content/files/search")) {
+          return jsonResponse({
+            data: {
+              results: [
+                {
+                  relative_path: "package-lock.json",
+                  match_line: 880,
+                  commit_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                },
+                {
+                  relative_path: "package.json",
+                  match_line: 27,
+                  commit_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    const cfg = { accountNames: { "111122223333": "prod" }, githubOrg: "acme", orgLabel: "Acme" };
+    const runResult = await watchNewExposures(client, { config: cfg, now });
+
+    // Cloud resource gets display name + owning repo + CODEOWNERS
+    const cloudCve = runResult.result.new_cloud_cves[0];
+    const resRef = cloudCve.resources[0];
+    assert.equal(resRef.display_name, "payments-api-prod-1");
+    assert.equal(resRef.owning_repo, "acme/terraform-stack-payments");
+    assert.deepEqual(resRef.codeowners, ["@acme/payments-platform"]);
+    // Correlated repos come from both code_impact and security_alerts (Dependabot)
+    assert.deepEqual(cloudCve.code_repos, ["acme/billing-service", "acme/legacy-worker"]);
+    assert.deepEqual(cloudCve.repo_codeowners, {
+      "acme/billing-service": ["@acme/billing-eng"],
+      "acme/legacy-worker": ["@acme/worker-eng"],
+    });
+
+    // Code finding gets CODEOWNERS + manifest preferred over lockfile + exact GitHub permalink
+    const kev = runResult.result.new_kev_code_findings[0];
+    assert.deepEqual(kev.codeowners, ["@acme/payments-eng"]);
+    assert.equal(kev.code_location?.relative_path, "package.json");
+    assert.equal(kev.code_location?.line, 27);
+    assert.equal(
+      kev.code_location?.url,
+      "https://github.com/acme/payments-api/blob/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/package.json#L27",
+    );
+
+    const payload = formatSecurityWatchSlack(runResult.result, cfg);
+    assert.ok(payload);
+    const rendered = JSON.stringify(payload);
+    assert.match(rendered, /terraform-stack-payments/);
+    assert.match(rendered, /@acme\/payments-platform/);
+    assert.match(rendered, /↳ Code:.*billing-service.*@acme\/billing-eng.*legacy-worker.*@acme\/worker-eng/);
+    assert.match(rendered, /@acme\/payments-eng/);
+    assert.match(rendered, /package\.json:27/);
+    assert.match(rendered, /blob\/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\/package\.json#L27/);
   });
 });
