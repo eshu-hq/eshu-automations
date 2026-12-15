@@ -948,4 +948,85 @@ describe("Eshu-native security watch deduplication", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  test("security watch CLI enforces --state-file, refuses to consume exposures without a sink, and surfaces partial warnings", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "eshu-watch-cli-"));
+    const stateFile = path.join(tmpDir, "state.json");
+    const server = http.createServer((req, res) => {
+      res.setHeader("content-type", "application/json");
+      if ((req.url ?? "").includes("/api/v0/security/findings")) {
+        res.statusCode = 200;
+        res.end(JSON.stringify({ data: { findings: [], truncated: true } }));
+        return;
+      }
+      // Simulate KEV / reachable backend failure while cloud succeeds -> partial failure
+      res.statusCode = 503;
+      res.end(JSON.stringify({ error: "unavailable" }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === "object");
+
+      // Missing --state-file on --seed-state -> exit 2
+      let err1 = "";
+      const c1 = await run(
+        ["security", "watch", "--eshu-url", `http://127.0.0.1:${addr.port}`, "--seed-state"],
+        { stdout: () => {}, stderr: (s) => (err1 += s) },
+      );
+      assert.equal(c1, 2);
+      assert.match(err1, /--seed-state requires --state-file/i);
+
+      // Missing sink on non-dry-run watch -> exit 2 and state file NOT written
+      let err2 = "";
+      const savedWebhook = process.env.SLACK_WEBHOOK_URL;
+      const savedBot = process.env.SLACK_BOT_TOKEN;
+      const savedGen = process.env.ESHU_WEBHOOK_URL;
+      delete process.env.SLACK_WEBHOOK_URL;
+      delete process.env.SLACK_BOT_TOKEN;
+      delete process.env.ESHU_WEBHOOK_URL;
+      try {
+        const c2 = await run(
+          [
+            "security",
+            "watch",
+            "--eshu-url",
+            `http://127.0.0.1:${addr.port}`,
+            "--state-file",
+            stateFile,
+          ],
+          { stdout: () => {}, stderr: (s) => (err2 += s) },
+        );
+        assert.equal(c2, 2);
+        assert.match(err2, /no alert sink configured/i);
+        assert.equal(fs.existsSync(stateFile), false);
+      } finally {
+        if (savedWebhook !== undefined) process.env.SLACK_WEBHOOK_URL = savedWebhook;
+        if (savedBot !== undefined) process.env.SLACK_BOT_TOKEN = savedBot;
+        if (savedGen !== undefined) process.env.ESHU_WEBHOOK_URL = savedGen;
+      }
+
+      // Partial failure + truncated page with 0 new exposures -> surfaces Warnings on stderr
+      let out3 = "";
+      let err3 = "";
+      const c3 = await run(
+        [
+          "security",
+          "watch",
+          "--eshu-url",
+          `http://127.0.0.1:${addr.port}`,
+          "--state-file",
+          stateFile,
+          "--dry-run",
+        ],
+        { stdout: (s) => (out3 += s), stderr: (s) => (err3 += s) },
+      );
+      assert.equal(c3, 0);
+      assert.match(out3, /No new exposures/);
+      assert.match(err3, /Warnings:.*truncated.*KEV code findings unavailable/i);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

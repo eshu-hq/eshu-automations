@@ -370,6 +370,25 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
   }
 
   if (sub === "watch") {
+    const isPreviewOnly = dryRun || slackPayloadOut || jsonOut;
+    if (seedState && !stateFile) {
+      io.stderr("Error: --seed-state requires --state-file <path>\n");
+      return 2;
+    }
+    if (!seedState && !isPreviewOnly && !stateFile) {
+      io.stderr(
+        "Error: security watch requires --state-file <path> for deduplication (pass --dry-run to preview without state)\n",
+      );
+      return 2;
+    }
+    const hasSink = Boolean(slackWebhook || (slackBotToken && slackChannel) || genericWebhookUrl);
+    if (!seedState && !isPreviewOnly && !hasSink) {
+      io.stderr(
+        "Error: no alert sink configured (set SLACK_WEBHOOK_URL, SLACK_BOT_TOKEN+SLACK_CHANNEL, or ESHU_WEBHOOK_URL; or pass --dry-run / --slack-payload / --json)\n",
+      );
+      return 2;
+    }
+
     const run = await watchNewExposures(client, {
       config,
       windowHours,
@@ -403,8 +422,9 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
     } else if (slackPayload) {
       postedSlack = await deliverSlack(slackPayload);
       postedWebhook = await deliverWebhook({ event: "eshu.security.watch", watch: result });
-      // Commit seen exposure IDs only after delivery succeeds (and never on --dry-run).
-      if (!dryRun && stateFile) {
+      // Commit seen exposure IDs ONLY after at least one sink actually delivered
+      // (never on --dry-run and never when no sink was configured).
+      if (!dryRun && stateFile && (postedSlack || postedWebhook)) {
         commitWatchState(stateFile, pendingSeenIds);
       }
     }
@@ -428,19 +448,28 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
       );
     } else if (seedState) {
       io.stdout(
-        `Seeded watch baseline: ${pendingSeenIds.length} exposure key(s) recorded${seeded ? ` in ${stateFile}` : " (dry-run or no --state-file)"}.\n`,
+        `Seeded watch baseline: ${pendingSeenIds.length} exposure key(s) recorded${seeded ? ` in ${stateFile}` : " (dry-run)"}.\n`,
       );
+      if (result.warnings.length > 0) {
+        io.stderr(`Warnings: ${result.warnings.join("; ")}\n`);
+      }
     } else if (!slackPayload) {
       const totalSuppressed =
         result.suppressed_seen_cloud_count + result.suppressed_seen_code_count;
       io.stdout(
         `No new exposures since last check (${totalSuppressed} previously alerted exposure(s) suppressed).\n`,
       );
+      if (result.warnings.length > 0) {
+        io.stderr(`Warnings: ${result.warnings.join("; ")}\n`);
+      }
     } else {
       io.stdout(`${slackPayload.text}\n`);
       if (postedSlack) io.stdout("Delivered security watch alert to Slack.\n");
       if (postedWebhook) io.stdout("Delivered security watch alert to JSON webhook.\n");
       if (dryRun) io.stdout("Dry-run: skipped sink delivery and state update.\n");
+      if (result.warnings.length > 0) {
+        io.stderr(`Warnings: ${result.warnings.join("; ")}\n`);
+      }
     }
     return 0;
   }

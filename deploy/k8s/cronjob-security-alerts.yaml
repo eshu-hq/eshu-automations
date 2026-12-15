@@ -102,6 +102,9 @@ spec:
 apiVersion: batch/v1
 kind: CronJob
 metadata:
+  # Upgrade note: if migrating from the earlier `eshu-bulletin-cve-filter`
+  # CronJob without GitOps pruning, delete the old CronJob after applying:
+  #   kubectl delete cronjob eshu-bulletin-cve-filter -n eshu
   name: eshu-security-exposure-watch
   namespace: eshu
 spec:

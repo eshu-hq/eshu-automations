@@ -644,6 +644,85 @@ export function commitWatchState(stateFilePath: string, pendingSeenIds: readonly
   saveAlertState(stateFilePath, state);
 }
 
+const WATCH_MAX_CLOUD_PAGES = 5;
+const WATCH_CLOUD_PAGE_SIZE = 200;
+const WATCH_MAX_CODE_PAGES = 5;
+const WATCH_CODE_PAGE_SIZE = 100;
+
+async function fetchPagedCloudFindings(
+  client: EshuClient,
+  accountId: string | undefined,
+  warnings: string[],
+): Promise<{ findings: EshuCloudSecurityFinding[]; sources: Array<"eshu-http" | "eshu-mcp"> }> {
+  const findings: EshuCloudSecurityFinding[] = [];
+  const sources: Array<"eshu-http" | "eshu-mcp"> = [];
+  let truncated = false;
+  for (let page = 0; page < WATCH_MAX_CLOUD_PAGES; page++) {
+    const res = await client.listSecurityFindings({
+      category: "vulnerability",
+      severity: "CRITICAL",
+      status: "ACTIVE",
+      accountId,
+      limit: WATCH_CLOUD_PAGE_SIZE,
+      offset: page * WATCH_CLOUD_PAGE_SIZE,
+    });
+    sources.push(res.source);
+    const batch = res.data.findings ?? [];
+    findings.push(...batch);
+    truncated = Boolean(res.data.truncated);
+    if (!truncated || batch.length === 0) break;
+  }
+  if (truncated) {
+    warnings.push(
+      `cloud security findings truncated after ${findings.length} row(s); coverage may be partial`,
+    );
+  }
+  return { findings, sources };
+}
+
+function extractSupplyChainCursor(nextCursor: unknown): string | undefined {
+  if (typeof nextCursor === "string" && nextCursor.trim()) return nextCursor.trim();
+  if (nextCursor && typeof nextCursor === "object") {
+    const rec = nextCursor as Record<string, unknown>;
+    if (typeof rec.after_finding_id === "string" && rec.after_finding_id.trim()) {
+      return rec.after_finding_id.trim();
+    }
+  }
+  return undefined;
+}
+
+async function fetchPagedSupplyChainFindings(
+  client: EshuClient,
+  baseOpts: Parameters<EshuClient["listSupplyChainImpactFindings"]>[0],
+  label: string,
+  warnings: string[],
+): Promise<{
+  findings: SecurityWatchResult["new_kev_code_findings"];
+  sources: Array<"eshu-http" | "eshu-mcp">;
+}> {
+  const findings: SecurityWatchResult["new_kev_code_findings"] = [];
+  const sources: Array<"eshu-http" | "eshu-mcp"> = [];
+  let cursor: string | undefined;
+  let truncated = false;
+  for (let page = 0; page < WATCH_MAX_CODE_PAGES; page++) {
+    const res = await client.listSupplyChainImpactFindings({
+      ...baseOpts,
+      limit: WATCH_CODE_PAGE_SIZE,
+      afterFindingId: cursor,
+    });
+    sources.push(res.source);
+    const batch = res.data.findings ?? [];
+    findings.push(...batch);
+    truncated = Boolean(res.data.truncated);
+    cursor = extractSupplyChainCursor(res.data.next_cursor);
+    if (!truncated || !cursor || batch.length === 0) break;
+  }
+  if (truncated) {
+    warnings.push(`${label} truncated after ${findings.length} row(s); coverage may be partial`);
+  }
+  return { findings, sources };
+}
+
 /**
  * Eshu-native deduplicated exposure watcher (no external RSS feeds).
  *
@@ -691,39 +770,41 @@ export async function watchNewExposures(
     .filter(Boolean);
 
   const [cloudRes, kevRes, reachableRes] = await Promise.allSettled([
-    client.listSecurityFindings({
-      category: "vulnerability",
-      severity: "CRITICAL",
-      status: "ACTIVE",
-      accountId: singleAccountId,
-      limit: 100,
-    }),
-    client.listSupplyChainImpactFindings({
-      priorityBucket: "critical",
-      kev: true,
-      sort: "priority_score_desc",
-      detail: "summary",
-      environment: opts.environment,
-      limit: 50,
-    }),
+    fetchPagedCloudFindings(client, singleAccountId, warnings),
+    fetchPagedSupplyChainFindings(
+      client,
+      {
+        priorityBucket: "critical",
+        kev: true,
+        sort: "priority_score_desc",
+        detail: "summary",
+        environment: opts.environment,
+      },
+      "KEV code findings",
+      warnings,
+    ),
     includeReachable
-      ? client.listSupplyChainImpactFindings({
-          severity: "critical",
-          reachability: "reachable",
-          sort: "priority_score_desc",
-          detail: "summary",
-          environment: opts.environment,
-          limit: 50,
-        })
+      ? fetchPagedSupplyChainFindings(
+          client,
+          {
+            severity: "critical",
+            reachability: "reachable",
+            sort: "priority_score_desc",
+            detail: "summary",
+            environment: opts.environment,
+          },
+          "reachable critical code findings",
+          warnings,
+        )
       : Promise.resolve(null),
   ]);
 
   let suppressedSeenCloud = 0;
   let newCloudCves: NewCloudCveGroup[] = [];
   if (cloudRes.status === "fulfilled") {
-    sources.add(cloudRes.value.source);
+    for (const s of cloudRes.value.sources) sources.add(s);
     const filteredFindings: EshuCloudSecurityFinding[] = [];
-    for (const f of cloudRes.value.data.findings ?? []) {
+    for (const f of cloudRes.value.findings) {
       if (!f.cve_id) continue;
       if (accountSet && !accountSet.has(f.account_id)) continue;
       const seenIso = f.first_seen_at ?? f.last_seen_at;
@@ -809,8 +890,8 @@ export async function watchNewExposures(
   const emittedCodeIds = new Set<string>();
 
   if (kevRes.status === "fulfilled") {
-    sources.add(kevRes.value.source);
-    for (const f of kevRes.value.data.findings ?? []) {
+    for (const s of kevRes.value.sources) sources.add(s);
+    for (const f of kevRes.value.findings) {
       if (isRepoExcluded(f.repository_name ?? f.repository_id, excludeRepoSet, excludePrefixes)) {
         excludedRepoCount += 1;
         continue;
@@ -834,8 +915,8 @@ export async function watchNewExposures(
   const newReachableCriticalFindings: SecurityWatchResult["new_reachable_critical_findings"] = [];
   if (includeReachable) {
     if (reachableRes.status === "fulfilled" && reachableRes.value !== null) {
-      sources.add(reachableRes.value.source);
-      for (const f of reachableRes.value.data.findings ?? []) {
+      for (const s of reachableRes.value.sources) sources.add(s);
+      for (const f of reachableRes.value.findings) {
         if (emittedCodeIds.has(f.finding_id)) continue;
         if (isRepoExcluded(f.repository_name ?? f.repository_id, excludeRepoSet, excludePrefixes)) {
           excludedRepoCount += 1;
