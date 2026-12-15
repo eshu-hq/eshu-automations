@@ -14,9 +14,10 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && chmod +x dist/src/cli.js",
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/src/cli.js",
+    "build:test": "tsc -p tsconfig.json && chmod +x dist/src/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm run build && node --test dist/test/*.test.js",
+    "test": "npm run build:test && node --test dist/test/*.test.js",
     "clean": "rm -rf dist"
   },
   "devDependencies": {
