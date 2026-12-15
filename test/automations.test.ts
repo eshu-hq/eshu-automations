@@ -326,6 +326,25 @@ describe("buildDailyVulnerabilityDigest + EC2 name hydration + sinks", () => {
                   },
                 ],
               },
+              {
+                uid: "f2",
+                source_service: "inspector2",
+                account_id: "111122223333",
+                region: "us-east-1",
+                finding_id: "arn:2",
+                severity_label: "CRITICAL",
+                cve_id: "CVE-2026-20002",
+                title: "CVE-2026-20002 - tomcat-embed-core",
+                exploit_available: true,
+                fix_available: true,
+                first_seen_at: "2026-12-15T06:00:00Z",
+                affected_resources: [
+                  {
+                    resource_id: "i-0abc123456789def0",
+                    resource_arn: "arn:aws:ec2:us-east-1:111122223333:instance/i-0abc123456789def0",
+                  },
+                ],
+              },
             ],
           },
         });
@@ -453,6 +472,7 @@ describe("buildDailyVulnerabilityDigest + EC2 name hydration + sinks", () => {
 
     assert.equal(digest.source, "mixed");
     assert.equal(digest.new_cloud_cves.length, 1);
+    assert.equal(digest.new_cloud_cves[0].first_seen_at, "2026-12-15T06:00:00Z");
     assert.equal(digest.new_cloud_cves[0].resources[0].display_name, "payments-worker-prod");
     assert.equal(digest.new_cloud_cves[0].resources[0].owning_repo, "acme/payments-worker");
     assert.equal(digest.new_cloud_cves[0].toxic_hosts_count, 2);
@@ -508,6 +528,52 @@ describe("buildDailyVulnerabilityDigest + EC2 name hydration + sinks", () => {
     await assert.rejects(
       () => postSlackWebhook("http://hooks.slack.com/services/TEXAMPLE/BEXAMPLE/EXAMPLETOKEN", slack),
       /must use https/,
+    );
+  });
+
+  test("reports source=none when every Eshu call fails and warns when resource hydration fails", async () => {
+    const failingClient = new EshuClient({
+      baseUrl: "http://eshu.local:8080",
+      fetchFn: async () => jsonResponse({ error: "down" }, 503),
+    });
+    const downDigest = await buildDailyVulnerabilityDigest(failingClient, {
+      now: new Date("2026-12-15T12:00:00Z"),
+    });
+    assert.equal(downDigest.source, "none");
+    assert.ok(downDigest.warnings.length >= 3);
+
+    const hydrationFailClient = new EshuClient({
+      baseUrl: "http://eshu.local:8080",
+      fetchFn: async (input) => {
+        const url = String(input);
+        if (url.includes("/api/v0/security/findings")) {
+          return jsonResponse({
+            data: {
+              findings: [
+                {
+                  uid: "f1",
+                  source_service: "inspector2",
+                  account_id: "111122223333",
+                  region: "us-east-1",
+                  finding_id: "arn:1",
+                  severity_label: "CRITICAL",
+                  cve_id: "CVE-2026-20002",
+                  first_seen_at: "2026-12-15T11:00:00Z",
+                  affected_resources: [{ resource_id: "i-123" }],
+                },
+              ],
+            },
+          });
+        }
+        return jsonResponse({ error: "unavailable" }, 503);
+      },
+    });
+    const hydrationDigest = await buildDailyVulnerabilityDigest(hydrationFailClient, {
+      now: new Date("2026-12-15T12:00:00Z"),
+      enrichTopCves: 0,
+    });
+    assert.ok(
+      hydrationDigest.warnings.some((w) => w.includes("resource name hydration unavailable")),
     );
   });
 });
@@ -619,11 +685,22 @@ describe("Slack slash-command bot & CLI", () => {
     assert.equal(badPort, 2);
     assert.match(err, /--port/);
 
-    // Verify /readyz fails closed (503) when Eshu is not configured, while /healthz returns 200
+    let cveErr = "";
+    const badCve = await run(["security", "correlate", "not-a-cve", "--eshu-url", "http://eshu.local:8080"], {
+      stdout: () => {},
+      stderr: (s) => (cveErr += s),
+    });
+    assert.equal(badCve, 2);
+    assert.match(cveErr, /invalid CVE identifier/i);
+
+    // Verify /readyz fails closed (503) when Eshu is not configured, while /healthz returns 200,
+    // and sync slash-command Eshu failure returns HTTP 200 ephemeral error instead of hanging.
     const unconfiguredClient = new EshuClient({ baseUrl: "" });
+    const secret = "test-secret";
     const server = createSlackBotServer({
       client: unconfiguredClient,
-      signingSecret: "test-secret",
+      signingSecret: secret,
+      logger: { info: () => {}, error: () => {} },
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
     try {
@@ -633,6 +710,23 @@ describe("Slack slash-command bot & CLI", () => {
       assert.equal(health.status, 200);
       const ready = await fetch(`http://127.0.0.1:${addr.port}/readyz`);
       assert.equal(ready.status, 503);
+
+      const body = "command=%2Feshu&text=cve+CVE-2026-20002";
+      const ts = String(Math.floor(Date.now() / 1000));
+      const sig = `v0=${crypto.createHmac("sha256", secret).update(`v0:${ts}:${body}`).digest("hex")}`;
+      const cmdRes = await fetch(`http://127.0.0.1:${addr.port}/slack/commands`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "x-slack-request-timestamp": ts,
+          "x-slack-signature": sig,
+        },
+        body,
+      });
+      assert.equal(cmdRes.status, 200);
+      const cmdJson = (await cmdRes.json()) as { response_type?: string; text?: string };
+      assert.equal(cmdJson.response_type, "ephemeral");
+      assert.match(cmdJson.text ?? "", /Eshu query failed/);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

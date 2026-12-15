@@ -257,9 +257,21 @@ export function createSlackBotServer(opts: SlackBotServerOptions): http.Server {
     // Immediate ack (< 3s Slack requirement)
     const isHelp = !text || /^help$/i.test(text);
     if (isHelp || !responseUrl) {
-      const reply = await executeSlashCommand(text, opts.client, config);
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ response_type: "ephemeral", ...reply }));
+      try {
+        const reply = await executeSlashCommand(text, opts.client, config);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ response_type: "ephemeral", ...reply }));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log.error(`Sync slash command "${text}" failed: ${msg}`);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            response_type: "ephemeral",
+            text: `Eshu query failed: ${msg}`,
+          }),
+        );
+      }
       return;
     }
 

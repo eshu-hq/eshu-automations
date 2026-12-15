@@ -133,7 +133,7 @@ function groupRecentCloudCves(
         }
       }
     }
-    if (seenIso > g.first_seen_at) {
+    if (seenIso < g.first_seen_at) {
       g.first_seen_at = seenIso;
     }
   }
@@ -170,6 +170,7 @@ function groupRecentCloudCves(
 async function hydrateCloudResourceMetadata(
   client: EshuClient,
   groups: NewCloudCveGroup[],
+  warnings: string[],
 ): Promise<void> {
   const selectors: string[] = [];
   const seen = new Set<string>();
@@ -211,8 +212,10 @@ async function hydrateCloudResourceMetadata(
         if (hit?.owningRepo) r.owning_repo = hit.owningRepo;
       }
     }
-  } catch {
-    // Non-fatal: fall back cleanly to resource_id if ownership resolution is unavailable.
+  } catch (err) {
+    warnings.push(
+      `resource name hydration unavailable: ${err instanceof Error ? err.message : String(err)}`,
+    );
   }
 }
 
@@ -348,7 +351,7 @@ export async function buildDailyVulnerabilityDigest(
     });
 
     if (opts.hydrateResourceNames !== false && newCloudCves.length > 0) {
-      await hydrateCloudResourceMetadata(client, newCloudCves);
+      await hydrateCloudResourceMetadata(client, newCloudCves, warnings);
     }
   } else {
     warnings.push(
@@ -408,7 +411,13 @@ export async function buildDailyVulnerabilityDigest(
   }
 
   const source: DailyVulnerabilityDigest["source"] =
-    sources.size > 1 ? "mixed" : sources.has("eshu-http") ? "eshu-http" : "eshu-mcp";
+    sources.size === 0
+      ? "none"
+      : sources.size > 1
+        ? "mixed"
+        : sources.has("eshu-http")
+          ? "eshu-http"
+          : "eshu-mcp";
 
   const scopeFilters: DailyVulnerabilityDigest["scope_filters"] =
     resolvedAccounts.length > 0 ||

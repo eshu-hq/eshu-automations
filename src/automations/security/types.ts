@@ -36,7 +36,7 @@ export interface NewCloudCveGroup {
 export interface DailyVulnerabilityDigest {
   generated_at: string;
   window_hours: number;
-  source: "eshu-http" | "eshu-mcp" | "mixed";
+  source: "eshu-http" | "eshu-mcp" | "mixed" | "none";
   posture: {
     cloud_total: number;
     cloud_critical: number;

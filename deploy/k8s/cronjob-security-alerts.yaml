@@ -87,6 +87,18 @@ spec:
               configMap:
                 name: eshu-automations-config
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: eshu-automations-state
+  namespace: eshu
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 100Mi
+---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -108,6 +120,7 @@ spec:
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
+            fsGroup: 10001
             seccompProfile:
               type: RuntimeDefault
           containers:
@@ -124,6 +137,8 @@ spec:
                 - "25"
                 - "--account-map"
                 - "/etc/eshu-automations/account-map.json"
+                - "--state-file"
+                - "/var/lib/eshu-automations/bulletin-state.json"
                 - "--timeout-ms"
                 - "20000"
               env:
@@ -143,6 +158,8 @@ spec:
                 - name: config
                   mountPath: /etc/eshu-automations
                   readOnly: true
+                - name: state
+                  mountPath: /var/lib/eshu-automations
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -159,3 +176,6 @@ spec:
             - name: config
               configMap:
                 name: eshu-automations-config
+            - name: state
+              persistentVolumeClaim:
+                claimName: eshu-automations-state

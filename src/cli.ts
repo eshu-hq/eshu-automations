@@ -402,6 +402,10 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
       io.stderr("Error: correlate requires a <CVE-ID> argument (e.g. CVE-2026-111497)\n");
       return 2;
     }
+    if (!/^CVE-\d{4}-\d{4,}$/i.test(cveId.trim())) {
+      io.stderr(`Error: invalid CVE identifier "${cveId}" (expected CVE-YYYY-NNNN+)\n`);
+      return 2;
+    }
     const env = await client.correlateCveEndToEnd(cveId);
     const slackPayload = formatCveCorrelationSlack(env.data, config);
     const affected = hasObservedImpact(env.data);
