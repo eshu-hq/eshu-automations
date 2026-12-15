@@ -1107,21 +1107,32 @@ describe("Eshu-native security watch deduplication", () => {
             data: {
               cve_id: "CVE-2026-77777",
               vulnerability: { known_exploited: false },
-              code_impact: [],
-              security_alerts: [],
+              code_impact: [
+                {
+                  finding_id: "ci-1",
+                  repository_name: "acme/billing-service",
+                },
+              ],
+              security_alerts: [
+                {
+                  provider: "github_dependabot",
+                  repository_name: "acme/legacy-worker",
+                  state: "open",
+                },
+              ],
               containers_and_sboms: { container_images: [], sbom_attachments: [] },
               cloud_runtime: [],
               blast_radius: [],
               missing_bridges: [],
               summary: {
-                code_repos_count: 0,
-                alerts_count: 0,
+                code_repos_count: 1,
+                alerts_count: 1,
                 container_images_count: 0,
                 sbom_attachments_count: 0,
                 cloud_findings_count: 1,
                 cloud_accounts: ["111122223333"],
                 toxic_hosts_count: 0,
-                correlates_code_and_cloud: false,
+                correlates_code_and_cloud: true,
               },
             },
           });
@@ -1136,6 +1147,22 @@ describe("Eshu-native security watch deduplication", () => {
                 repo_slug: "acme/terraform-stack-payments",
                 default_codeowners: ["@acme/payments-platform"],
                 resource: { resource_id: "i-999", name: "payments-api-prod-1" },
+              };
+            }
+            if (sel === "acme/billing-service") {
+              return {
+                selector: sel,
+                status: "resolved",
+                repo_slug: "acme/billing-service",
+                default_codeowners: ["@acme/billing-eng"],
+              };
+            }
+            if (sel === "acme/legacy-worker") {
+              return {
+                selector: sel,
+                status: "resolved",
+                repo_slug: "acme/legacy-worker",
+                default_codeowners: ["@acme/worker-eng"],
               };
             }
             return {
@@ -1173,10 +1200,17 @@ describe("Eshu-native security watch deduplication", () => {
     const runResult = await watchNewExposures(client, { config: cfg, now });
 
     // Cloud resource gets display name + owning repo + CODEOWNERS
-    const resRef = runResult.result.new_cloud_cves[0].resources[0];
+    const cloudCve = runResult.result.new_cloud_cves[0];
+    const resRef = cloudCve.resources[0];
     assert.equal(resRef.display_name, "payments-api-prod-1");
     assert.equal(resRef.owning_repo, "acme/terraform-stack-payments");
     assert.deepEqual(resRef.codeowners, ["@acme/payments-platform"]);
+    // Correlated repos come from both code_impact and security_alerts (Dependabot)
+    assert.deepEqual(cloudCve.code_repos, ["acme/billing-service", "acme/legacy-worker"]);
+    assert.deepEqual(cloudCve.repo_codeowners, {
+      "acme/billing-service": ["@acme/billing-eng"],
+      "acme/legacy-worker": ["@acme/worker-eng"],
+    });
 
     // Code finding gets CODEOWNERS + manifest preferred over lockfile + exact GitHub permalink
     const kev = runResult.result.new_kev_code_findings[0];
@@ -1193,6 +1227,7 @@ describe("Eshu-native security watch deduplication", () => {
     const rendered = JSON.stringify(payload);
     assert.match(rendered, /terraform-stack-payments/);
     assert.match(rendered, /@acme\/payments-platform/);
+    assert.match(rendered, /↳ Code:.*billing-service.*@acme\/billing-eng.*legacy-worker.*@acme\/worker-eng/);
     assert.match(rendered, /@acme\/payments-eng/);
     assert.match(rendered, /package\.json:27/);
     assert.match(rendered, /blob\/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\/package\.json#L27/);

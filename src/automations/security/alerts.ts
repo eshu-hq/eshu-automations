@@ -228,6 +228,33 @@ function pickBestCodeHit(hits: EshuFileContentSearchHit[]): EshuFileContentSearc
   return best;
 }
 
+function extractCorrelatedRepos(
+  corr: EshuCveCorrelation,
+  excludeRepoSet: ReadonlySet<string>,
+  excludePrefixes: readonly string[],
+): string[] {
+  const repos = new Set<string>();
+  for (const f of corr.code_impact ?? []) {
+    const name = f.repository_name?.trim();
+    if (name && !isRepoExcluded(name, excludeRepoSet, excludePrefixes)) {
+      repos.add(name);
+    }
+  }
+  for (const alert of corr.security_alerts ?? []) {
+    const rec = alert as Record<string, unknown>;
+    const raw =
+      (typeof rec.repository_name === "string" && rec.repository_name) ||
+      (typeof rec.repo_slug === "string" && rec.repo_slug) ||
+      (typeof rec.repository === "string" && rec.repository) ||
+      "";
+    const name = raw.trim();
+    if (name && !isRepoExcluded(name, excludeRepoSet, excludePrefixes)) {
+      repos.add(name);
+    }
+  }
+  return Array.from(repos).sort();
+}
+
 export function buildGitHubFileUrl(
   repoName: string | undefined,
   relativePath: string,
@@ -416,7 +443,7 @@ async function enrichCodeFindingsWithOwnershipAndLocations(
       typeof best.match_line === "number" && best.match_line > 0 ? best.match_line : undefined;
     const commitSha = best.commit_sha?.trim() || undefined;
     const url = buildGitHubFileUrl(
-      lookupPairs[i].repoName ?? lookupPairs[i].repoSelector,
+      lookupPairs[i].repoName,
       best.relative_path,
       githubOrg,
       commitSha,
@@ -550,16 +577,7 @@ export async function buildDailyVulnerabilityDigest(
         const corr = r.value.data;
         toEnrich[i].toxic_hosts_count = corr.summary.toxic_hosts_count;
         toEnrich[i].known_exploited = Boolean(corr.vulnerability?.known_exploited);
-        toEnrich[i].code_repos = Array.from(
-          new Set(
-            corr.code_impact
-              .map((f) => f.repository_name)
-              .filter(
-                (name): name is string =>
-                  Boolean(name) && !isRepoExcluded(name, excludeRepoSet, excludePrefixes),
-              ),
-          ),
-        ).sort();
+        toEnrich[i].code_repos = extractCorrelatedRepos(corr, excludeRepoSet, excludePrefixes);
       }
     }
 
@@ -1086,16 +1104,7 @@ export async function watchNewExposures(
         const corr = r.value.data;
         toEnrich[i].toxic_hosts_count = corr.summary.toxic_hosts_count;
         toEnrich[i].known_exploited = Boolean(corr.vulnerability?.known_exploited);
-        toEnrich[i].code_repos = Array.from(
-          new Set(
-            corr.code_impact
-              .map((f) => f.repository_name)
-              .filter(
-                (name): name is string =>
-                  Boolean(name) && !isRepoExcluded(name, excludeRepoSet, excludePrefixes),
-              ),
-          ),
-        ).sort();
+        toEnrich[i].code_repos = extractCorrelatedRepos(corr, excludeRepoSet, excludePrefixes);
       }
     }
 
