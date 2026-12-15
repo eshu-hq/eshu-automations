@@ -2,11 +2,10 @@
 
 FROM node:22-alpine AS builder
 WORKDIR /app
-COPY package.json tsconfig.json ./
+COPY package.json tsconfig.json tsconfig.build.json ./
 COPY package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 COPY src ./src
-COPY test ./test
 RUN npm run build
 
 FROM node:22-alpine AS runtime
