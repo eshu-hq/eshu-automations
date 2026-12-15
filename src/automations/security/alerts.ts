@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 eshu-hq
+
+import fs from "node:fs";
+import { resolveAccountId, type AutomationConfig } from "../../config";
+import { parseBulletinFeed } from "../../core/rss";
+import { loadAlertState, saveAlertState } from "../../core/state";
+import {
+  EshuClient,
+  type EshuCloudSecurityFinding,
+  type EshuCveCorrelation,
+} from "../../eshu-client";
+import type {
+  DailyVulnerabilityDigest,
+  FilterFeedResult,
+  HydratedCloudResourceRef,
+  MatchedBulletin,
+  NewCloudCveGroup,
+} from "./types";
+
+export const DEFAULT_AWS_BULLETINS_RSS =
+  "https://aws.amazon.com/security/security-bulletins/rss/recent.rss";
+
+export function hasObservedImpact(corr: EshuCveCorrelation): boolean {
+  const s = corr.summary;
+  return (
+    s.code_repos_count +
+      s.alerts_count +
+      s.container_images_count +
+      s.cloud_findings_count +
+      s.toxic_hosts_count >
+    0
+  );
+}
+
+function normalizeRepoShortName(raw?: string): string {
+  const trimmed = (raw ?? "").trim().toLowerCase();
+  const slashIdx = trimmed.indexOf("/");
+  return slashIdx >= 0 ? trimmed.slice(slashIdx + 1) : trimmed;
+}
+
+export function isRepoExcluded(
+  repoName: string | undefined,
+  excludeRepos?: ReadonlySet<string>,
+  excludePrefixes?: readonly string[],
+): boolean {
+  const full = (repoName ?? "").trim().toLowerCase();
+  const short = normalizeRepoShortName(repoName);
+  if (!short) return false;
+  if (excludeRepos && (excludeRepos.has(short) || excludeRepos.has(full))) return true;
+  if (excludePrefixes) {
+    for (const p of excludePrefixes) {
+      if (p && (short.startsWith(p) || full.startsWith(p))) return true;
+    }
+  }
+  return false;
+}
+
+export interface BuildDigestOptions {
+  config?: AutomationConfig;
+  windowHours?: number;
+  accountId?: string;
+  accounts?: string[];
+  environment?: string;
+  excludeRepos?: string[];
+  excludeRepoPrefixes?: string[];
+  topActionsLimit?: number;
+  enrichTopCves?: number;
+  hydrateResourceNames?: boolean;
+  onlyNew?: boolean;
+  stateFile?: string;
+  updateState?: boolean;
+  now?: Date;
+}
+
+function groupRecentCloudCves(
+  findings: EshuCloudSecurityFinding[],
+  cutoffMs: number,
+): NewCloudCveGroup[] {
+  const groups = new Map<
+    string,
+    {
+      cve_id: string;
+      title: string;
+      severity: string;
+      exploit_available: boolean;
+      fix_available: boolean;
+      first_seen_at: string;
+      accounts: Set<string>;
+      resources: Map<string, HydratedCloudResourceRef>;
+      finding_count: number;
+      console_url?: string;
+    }
+  >();
+
+  for (const f of findings) {
+    if (!f.cve_id) continue;
+    const seenIso = f.first_seen_at ?? f.last_seen_at;
+    if (!seenIso) continue;
+    const seenMs = Date.parse(seenIso);
+    if (!Number.isFinite(seenMs) || seenMs < cutoffMs) continue;
+
+    const cve = f.cve_id.toUpperCase();
+    let g = groups.get(cve);
+    if (!g) {
+      g = {
+        cve_id: cve,
+        title: f.title ?? cve,
+        severity: f.severity_label,
+        exploit_available: Boolean(f.exploit_available),
+        fix_available: Boolean(f.fix_available),
+        first_seen_at: seenIso,
+        accounts: new Set<string>(),
+        resources: new Map<string, HydratedCloudResourceRef>(),
+        finding_count: 0,
+        console_url: f.console_url,
+      };
+      groups.set(cve, g);
+    }
+    g.finding_count += 1;
+    if (f.exploit_available) g.exploit_available = true;
+    if (f.fix_available) g.fix_available = true;
+    if (f.account_id) g.accounts.add(f.account_id);
+    if (f.affected_resources) {
+      for (const r of f.affected_resources) {
+        const resId = r.resource_id ?? r.resource_arn ?? r.resource_uid;
+        if (!resId) continue;
+        if (!g.resources.has(resId)) {
+          g.resources.set(resId, {
+            resource_id: resId,
+            resource_arn: r.resource_arn,
+          });
+        }
+      }
+    }
+    if (seenIso > g.first_seen_at) {
+      g.first_seen_at = seenIso;
+    }
+  }
+
+  return Array.from(groups.values())
+    .map((g) => {
+      const resources = Array.from(g.resources.values()).sort((a, b) =>
+        a.resource_id.localeCompare(b.resource_id),
+      );
+      return {
+        cve_id: g.cve_id,
+        title: g.title,
+        severity: g.severity,
+        exploit_available: g.exploit_available,
+        fix_available: g.fix_available,
+        first_seen_at: g.first_seen_at,
+        accounts: Array.from(g.accounts).sort(),
+        resource_ids: resources.map((r) => r.resource_id),
+        resources,
+        finding_count: g.finding_count,
+        console_url: g.console_url,
+        toxic_hosts_count: 0,
+        code_repos: [],
+        known_exploited: false,
+      };
+    })
+    .sort((a, b) => {
+      if (a.exploit_available !== b.exploit_available) return a.exploit_available ? -1 : 1;
+      if (a.finding_count !== b.finding_count) return b.finding_count - a.finding_count;
+      return b.first_seen_at.localeCompare(a.first_seen_at);
+    });
+}
+
+async function hydrateCloudResourceMetadata(
+  client: EshuClient,
+  groups: NewCloudCveGroup[],
+): Promise<void> {
+  const selectors: string[] = [];
+  const seen = new Set<string>();
+  for (const g of groups.slice(0, 10)) {
+    for (const r of g.resources.slice(0, 5)) {
+      const sel = r.resource_arn ?? r.resource_id;
+      if (sel && !seen.has(sel)) {
+        seen.add(sel);
+        selectors.push(sel);
+      }
+    }
+  }
+  if (selectors.length === 0) return;
+
+  try {
+    const res = await client.resolveResourceOwners(selectors.slice(0, 100));
+    const bySelector = new Map<
+      string,
+      { displayName?: string; owningRepo?: string }
+    >();
+    for (const item of res.data.results ?? []) {
+      const rawName = item.resource?.name?.trim();
+      const rawId = item.resource?.resource_id?.trim();
+      const displayName = rawName && rawName !== rawId ? rawName : undefined;
+      const owningRepo = item.repository?.repo_slug ?? item.repository?.name;
+      if (displayName || owningRepo) {
+        if (item.selector) bySelector.set(item.selector, { displayName, owningRepo });
+        if (item.resource?.arn) bySelector.set(item.resource.arn, { displayName, owningRepo });
+        if (rawId) bySelector.set(rawId, { displayName, owningRepo });
+      }
+    }
+
+    for (const g of groups) {
+      for (const r of g.resources) {
+        const hit =
+          (r.resource_arn ? bySelector.get(r.resource_arn) : undefined) ??
+          bySelector.get(r.resource_id);
+        if (hit?.displayName) r.display_name = hit.displayName;
+        if (hit?.owningRepo) r.owning_repo = hit.owningRepo;
+      }
+    }
+  } catch {
+    // Non-fatal: fall back cleanly to resource_id if ownership resolution is unavailable.
+  }
+}
+
+export async function buildDailyVulnerabilityDigest(
+  client: EshuClient,
+  opts: BuildDigestOptions = {},
+): Promise<DailyVulnerabilityDigest> {
+  const now = opts.now ?? new Date();
+  const windowHours = Math.max(1, Math.min(720, opts.windowHours ?? 24));
+  const cutoffMs = now.getTime() - windowHours * 3_600_000;
+  const topActionsLimit = Math.max(1, Math.min(20, opts.topActionsLimit ?? 5));
+  const enrichTopCves = Math.max(0, Math.min(10, opts.enrichTopCves ?? 5));
+  const accountNames = opts.config?.accountNames ?? {};
+
+  const state = loadAlertState(opts.stateFile);
+  const seenIds = new Set(state.seen_finding_ids);
+  const warnings: string[] = [];
+  const sources = new Set<"eshu-http" | "eshu-mcp">();
+
+  const resolvedAccounts = Array.from(
+    new Set(
+      [...(opts.accounts ?? []), ...(opts.accountId ? [opts.accountId] : [])]
+        .map((a) => resolveAccountId(a, accountNames))
+        .filter(Boolean),
+    ),
+  );
+  const accountSet = resolvedAccounts.length > 0 ? new Set(resolvedAccounts) : null;
+  const singleAccountId = resolvedAccounts.length === 1 ? resolvedAccounts[0] : undefined;
+
+  const excludeRepoSet = new Set(
+    (opts.excludeRepos ?? []).map((r) => r.trim().toLowerCase()).filter(Boolean),
+  );
+  const excludePrefixes = (opts.excludeRepoPrefixes ?? [])
+    .map((p) => p.trim().toLowerCase())
+    .filter(Boolean);
+
+  const [postureRes, cloudRes, kevRes, actionsRes, progressRes] = await Promise.allSettled([
+    client.getSecurityPosture({ accountId: singleAccountId, environment: opts.environment }),
+    client.listSecurityFindings({
+      category: "vulnerability",
+      severity: "CRITICAL",
+      status: "ACTIVE",
+      accountId: singleAccountId,
+      limit: 100,
+    }),
+    client.listSupplyChainImpactFindings({
+      priorityBucket: "critical",
+      kev: true,
+      sort: "priority_score_desc",
+      detail: "summary",
+      environment: opts.environment,
+      limit: 50,
+    }),
+    client.rankRemediationActions({
+      limit: topActionsLimit,
+      accountId: singleAccountId,
+      environment: opts.environment,
+    }),
+    client.getSecurityRemediationProgress({
+      baselineWindowDays: 1,
+      maxDeltas: 1,
+      maxTickets: 10,
+      accountId: singleAccountId,
+    }),
+  ]);
+
+  let posture: DailyVulnerabilityDigest["posture"] = null;
+  if (postureRes.status === "fulfilled") {
+    sources.add(postureRes.value.source);
+    const p = postureRes.value.data;
+    posture = {
+      cloud_total: p.cloud_findings?.total_findings ?? 0,
+      cloud_critical: p.cloud_findings?.by_severity?.CRITICAL ?? 0,
+      cloud_high: p.cloud_findings?.by_severity?.HIGH ?? 0,
+      exploit_available: p.cloud_findings?.exploit_available ?? 0,
+      fix_available: p.cloud_findings?.fix_available ?? 0,
+      toxic_unique_hosts: p.toxic_hosts?.unique_hosts ?? 0,
+      toxic_critical: p.toxic_hosts?.by_severity?.critical ?? 0,
+      collectors_live: p.collector_readiness?.live ?? 0,
+      collectors_total: p.collector_readiness?.total ?? 0,
+      collectors_degraded: p.collector_readiness?.degraded ?? 0,
+    };
+    if ((p.collector_readiness?.degraded ?? 0) > 0) {
+      warnings.push(`${p.collector_readiness?.degraded} collector(s) degraded`);
+    }
+  } else {
+    warnings.push(
+      `posture unavailable: ${postureRes.reason instanceof Error ? postureRes.reason.message : String(postureRes.reason)}`,
+    );
+  }
+
+  let newCloudCves: NewCloudCveGroup[] = [];
+  if (cloudRes.status === "fulfilled") {
+    sources.add(cloudRes.value.source);
+    const rawCloud = (cloudRes.value.data.findings ?? []).filter(
+      (f) => !accountSet || accountSet.has(f.account_id),
+    );
+    newCloudCves = groupRecentCloudCves(rawCloud, cutoffMs);
+    if (opts.onlyNew && seenIds.size > 0) {
+      newCloudCves = newCloudCves.filter((g) => !seenIds.has(`cloud-cve:${g.cve_id}`));
+    }
+
+    const toEnrich = newCloudCves.slice(0, enrichTopCves);
+    const enrichResults = await Promise.allSettled(
+      toEnrich.map((g) => client.correlateCveEndToEnd(g.cve_id)),
+    );
+    for (let i = 0; i < toEnrich.length; i++) {
+      const r = enrichResults[i];
+      if (r.status === "fulfilled") {
+        const corr = r.value.data;
+        toEnrich[i].toxic_hosts_count = corr.summary.toxic_hosts_count;
+        toEnrich[i].known_exploited = Boolean(corr.vulnerability?.known_exploited);
+        toEnrich[i].code_repos = Array.from(
+          new Set(
+            corr.code_impact
+              .map((f) => f.repository_name)
+              .filter(
+                (name): name is string =>
+                  Boolean(name) && !isRepoExcluded(name, excludeRepoSet, excludePrefixes),
+              ),
+          ),
+        ).sort();
+      }
+    }
+
+    newCloudCves.sort((a, b) => {
+      if (a.known_exploited !== b.known_exploited) return a.known_exploited ? -1 : 1;
+      if (a.toxic_hosts_count !== b.toxic_hosts_count)
+        return b.toxic_hosts_count - a.toxic_hosts_count;
+      if (a.exploit_available !== b.exploit_available) return a.exploit_available ? -1 : 1;
+      if (a.finding_count !== b.finding_count) return b.finding_count - a.finding_count;
+      return b.first_seen_at.localeCompare(a.first_seen_at);
+    });
+
+    if (opts.hydrateResourceNames !== false && newCloudCves.length > 0) {
+      await hydrateCloudResourceMetadata(client, newCloudCves);
+    }
+  } else {
+    warnings.push(
+      `cloud findings unavailable: ${cloudRes.reason instanceof Error ? cloudRes.reason.message : String(cloudRes.reason)}`,
+    );
+  }
+
+  let kevCodeFindings: DailyVulnerabilityDigest["kev_code_findings"] = [];
+  let newKevCodeCount = 0;
+  let suppressedSeenKevCount = 0;
+  let excludedRepoFindingsCount = 0;
+  if (kevRes.status === "fulfilled") {
+    sources.add(kevRes.value.source);
+    const rawFindings = kevRes.value.data.findings ?? [];
+    const kept = [];
+    for (const f of rawFindings) {
+      if (isRepoExcluded(f.repository_name ?? f.repository_id, excludeRepoSet, excludePrefixes)) {
+        excludedRepoFindingsCount += 1;
+        continue;
+      }
+      const isNew = !seenIds.has(f.finding_id);
+      if (isNew) newKevCodeCount += 1;
+      kept.push({ ...f, is_new: isNew });
+    }
+    if (opts.onlyNew && seenIds.size > 0) {
+      kevCodeFindings = kept.filter((f) => f.is_new);
+      suppressedSeenKevCount = kept.length - kevCodeFindings.length;
+    } else {
+      kevCodeFindings = kept;
+    }
+  } else {
+    warnings.push(
+      `KEV code findings unavailable: ${kevRes.reason instanceof Error ? kevRes.reason.message : String(kevRes.reason)}`,
+    );
+  }
+
+  const topActions =
+    actionsRes.status === "fulfilled"
+      ? (sources.add(actionsRes.value.source), actionsRes.value.data.actions ?? [])
+      : (warnings.push(
+          `ranked actions unavailable: ${actionsRes.reason instanceof Error ? actionsRes.reason.message : String(actionsRes.reason)}`,
+        ),
+        []);
+
+  const unticketedExposures =
+    progressRes.status === "fulfilled"
+      ? (sources.add(progressRes.value.source),
+        (progressRes.value.data.unticketed_exposures ?? []).filter(
+          (u) => !accountSet || accountSet.has(u.account_id),
+        ))
+      : [];
+
+  if (opts.stateFile && opts.updateState) {
+    for (const g of newCloudCves) state.seen_finding_ids.push(`cloud-cve:${g.cve_id}`);
+    for (const f of kevCodeFindings) state.seen_finding_ids.push(f.finding_id);
+    saveAlertState(opts.stateFile, state);
+  }
+
+  const source: DailyVulnerabilityDigest["source"] =
+    sources.size > 1 ? "mixed" : sources.has("eshu-http") ? "eshu-http" : "eshu-mcp";
+
+  const scopeFilters: DailyVulnerabilityDigest["scope_filters"] =
+    resolvedAccounts.length > 0 ||
+    opts.environment ||
+    excludeRepoSet.size > 0 ||
+    excludePrefixes.length > 0
+      ? {
+          accounts: resolvedAccounts.length > 0 ? resolvedAccounts : undefined,
+          environment: opts.environment,
+          exclude_repos: excludeRepoSet.size > 0 ? Array.from(excludeRepoSet).sort() : undefined,
+          exclude_repo_prefixes: excludePrefixes.length > 0 ? excludePrefixes : undefined,
+        }
+      : undefined;
+
+  return {
+    generated_at: now.toISOString(),
+    window_hours: windowHours,
+    source,
+    posture,
+    new_cloud_cves: newCloudCves,
+    kev_code_findings: kevCodeFindings,
+    new_kev_code_count: newKevCodeCount,
+    suppressed_seen_kev_count: suppressedSeenKevCount || undefined,
+    excluded_repo_findings_count: excludedRepoFindingsCount || undefined,
+    scope_filters: scopeFilters,
+    top_actions: topActions,
+    unticketed_exposures: unticketedExposures,
+    warnings,
+  };
+}
+
+export interface FilterFeedOptions {
+  feedUrl?: string;
+  feedFile?: string;
+  maxItems?: number;
+  stateFile?: string;
+  updateState?: boolean;
+  fetchFn?: typeof fetch;
+  now?: Date;
+}
+
+export async function filterBulletinFeed(
+  client: EshuClient,
+  opts: FilterFeedOptions = {},
+): Promise<FilterFeedResult> {
+  const now = opts.now ?? new Date();
+  const warnings: string[] = [];
+  const fetchFn = opts.fetchFn ?? fetch;
+
+  let rawFeed = "";
+  let feedSource = "";
+  if (opts.feedFile) {
+    feedSource = opts.feedFile;
+    rawFeed = fs.readFileSync(opts.feedFile, "utf8");
+  } else {
+    feedSource = opts.feedUrl ?? DEFAULT_AWS_BULLETINS_RSS;
+    const res = await fetchFn(feedSource, {
+      method: "GET",
+      headers: { Accept: "application/rss+xml, application/atom+xml, application/json, text/xml" },
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to fetch feed ${feedSource}: HTTP ${res.status}`);
+    }
+    rawFeed = await res.text();
+  }
+
+  const allItems = parseBulletinFeed(rawFeed);
+  const maxItems = Math.max(1, Math.min(200, opts.maxItems ?? 30));
+  const items = allItems.slice(0, maxItems);
+
+  const state = loadAlertState(opts.stateFile);
+  const seenBulletins = new Set(state.seen_bulletin_ids);
+  const correlationCache = new Map<string, EshuCveCorrelation | null>();
+
+  let skippedSeen = 0;
+  let itemsWithoutCves = 0;
+  let droppedIrrelevant = 0;
+  const matched: MatchedBulletin[] = [];
+
+  for (const item of items) {
+    if (seenBulletins.has(item.id)) {
+      skippedSeen += 1;
+      continue;
+    }
+    if (item.cves.length === 0) {
+      itemsWithoutCves += 1;
+      continue;
+    }
+
+    const hitCorrelations: EshuCveCorrelation[] = [];
+    for (const cveId of item.cves) {
+      if (!correlationCache.has(cveId)) {
+        try {
+          const env = await client.correlateCveEndToEnd(cveId);
+          correlationCache.set(cveId, env.data);
+        } catch (err) {
+          correlationCache.set(cveId, null);
+          warnings.push(
+            `CVE ${cveId} correlation failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      const corr = correlationCache.get(cveId);
+      if (corr && hasObservedImpact(corr)) {
+        hitCorrelations.push(corr);
+      }
+    }
+
+    if (hitCorrelations.length === 0) {
+      droppedIrrelevant += 1;
+    } else {
+      const accounts = new Set<string>();
+      const repos = new Set<string>();
+      let cloudFindings = 0;
+      let toxicHosts = 0;
+      for (const c of hitCorrelations) {
+        cloudFindings += c.summary.cloud_findings_count;
+        toxicHosts += c.summary.toxic_hosts_count;
+        for (const a of c.summary.cloud_accounts) accounts.add(a);
+        for (const f of c.code_impact) {
+          if (f.repository_name) repos.add(f.repository_name);
+        }
+      }
+      matched.push({
+        bulletin: item,
+        correlations: hitCorrelations,
+        total_affected_repos: repos.size,
+        total_cloud_findings: cloudFindings,
+        total_toxic_hosts: toxicHosts,
+        affected_accounts: Array.from(accounts).sort(),
+      });
+    }
+
+    if (opts.stateFile && opts.updateState) {
+      state.seen_bulletin_ids.push(item.id);
+    }
+  }
+
+  if (opts.stateFile && opts.updateState) {
+    saveAlertState(opts.stateFile, state);
+  }
+
+  return {
+    generated_at: now.toISOString(),
+    feed_source: feedSource,
+    total_items: items.length,
+    skipped_seen: skippedSeen,
+    items_without_cves: itemsWithoutCves,
+    dropped_irrelevant: droppedIrrelevant,
+    matched,
+    warnings,
+  };
+}
