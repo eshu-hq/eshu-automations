@@ -1369,4 +1369,121 @@ describe("Eshu-native security watch deduplication", () => {
       false,
     );
   });
+
+  test("falls back to offset + batch.length without next_offset and paginates over MCP fallback", async () => {
+    const now = new Date("2026-12-16T12:00:00Z");
+    const mcpCalls: Array<Record<string, unknown>> = [];
+
+    const client = new EshuClient({
+      baseUrl: "http://eshu-extracted-api.test",
+      mcpUrl: "http://eshu-mcp.test",
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.startsWith("http://eshu-extracted-api.test/api/v0/security/findings")) {
+          // Force MCP fallback for security findings pagination.
+          return jsonResponse({ error: "unavailable" }, 503);
+        }
+        if (url === "http://eshu-mcp.test/mcp/message") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            params?: { name?: string; arguments?: Record<string, unknown> };
+          };
+          if (body.params?.name === "list_security_findings") {
+            const args = body.params.arguments ?? {};
+            mcpCalls.push(args);
+            const offset = Number(args.offset ?? 0);
+            if (offset === 0) {
+              // Deliberately omit next_offset: next page must request offset = 0 + 2 = 2.
+              return jsonResponse({
+                jsonrpc: "2.0",
+                id: 1,
+                result: {
+                  data: {
+                    findings: [
+                      {
+                        uid: "mcp-f-1",
+                        source_service: "inspector2",
+                        account_id: "111122223333",
+                        region: "us-east-1",
+                        finding_id: "mcp-f-1",
+                        severity_label: "CRITICAL",
+                        cve_id: "CVE-2026-20001",
+                        first_seen_at: "2026-12-16T11:00:00Z",
+                        last_seen_at: "2026-12-16T11:30:00Z",
+                        affected_resources: [{ resource_id: "i-mcp-1" }],
+                      },
+                      {
+                        uid: "mcp-f-2",
+                        source_service: "inspector2",
+                        account_id: "111122223333",
+                        region: "us-east-1",
+                        finding_id: "mcp-f-2",
+                        severity_label: "CRITICAL",
+                        cve_id: "CVE-2026-20002",
+                        first_seen_at: "2026-12-16T10:00:00Z",
+                        last_seen_at: "2026-12-16T10:30:00Z",
+                        affected_resources: [{ resource_id: "i-mcp-2" }],
+                      },
+                    ],
+                    truncated: true,
+                  },
+                },
+              });
+            }
+            if (offset === 2) {
+              return jsonResponse({
+                jsonrpc: "2.0",
+                id: 1,
+                result: {
+                  data: {
+                    findings: [
+                      {
+                        uid: "mcp-f-3",
+                        source_service: "inspector2",
+                        account_id: "111122223333",
+                        region: "us-east-1",
+                        finding_id: "mcp-f-3",
+                        severity_label: "CRITICAL",
+                        cve_id: "CVE-2026-20003",
+                        first_seen_at: "2026-12-16T09:00:00Z",
+                        last_seen_at: "2026-12-16T09:30:00Z",
+                        affected_resources: [{ resource_id: "i-mcp-3" }],
+                      },
+                    ],
+                    truncated: false,
+                  },
+                },
+              });
+            }
+          }
+          return jsonResponse({ jsonrpc: "2.0", id: 1, result: { data: { findings: [], truncated: false } } });
+        }
+        if (url.includes("/api/v0/supply-chain/impact/findings")) {
+          return jsonResponse({ data: { findings: [], truncated: false } });
+        }
+        if (url.includes("/api/v0/security/cve/")) {
+          return jsonResponse({ data: { cve_id: "CVE-2026-20001", summary: {} } });
+        }
+        if (url.includes("/api/v0/ownership/resolve")) {
+          return jsonResponse({ data: { results: [] } });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    const runResult = await watchNewExposures(client, { now, windowHours: 24 });
+    assert.equal(mcpCalls.length, 2);
+    assert.equal(mcpCalls[0].offset, undefined);
+    assert.equal(mcpCalls[0].sort, "last_seen_desc");
+    assert.equal(mcpCalls[1].offset, 2);
+    assert.equal(mcpCalls[1].sort, "last_seen_desc");
+    assert.equal(runResult.result.source, "mixed");
+    assert.deepEqual(
+      runResult.result.new_cloud_cves.map((c) => c.cve_id).sort(),
+      ["CVE-2026-20001", "CVE-2026-20002", "CVE-2026-20003"],
+    );
+    assert.equal(
+      runResult.result.warnings.some((w) => w.includes("truncated")),
+      false,
+    );
+  });
 });
