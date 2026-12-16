@@ -52,10 +52,12 @@ spec:
                 - "--account-map"
                 - "/etc/eshu-automations/account-map.json"
                 - "--timeout-ms"
-                - "20000"
+                - "60000"
               env:
                 - name: ESHU_URL
                   value: "http://eshu-api.eshu.svc.cluster.local:8080"
+                - name: ESHU_MCP_URL
+                  value: "http://eshu-mcp-server.eshu.svc.cluster.local:8080"
                 - name: ESHU_API_TOKEN
                   valueFrom:
                     secretKeyRef:
@@ -142,10 +144,12 @@ spec:
                 - "--state-file"
                 - "/var/lib/eshu-automations/watch-state.json"
                 - "--timeout-ms"
-                - "20000"
+                - "60000"
               env:
                 - name: ESHU_URL
                   value: "http://eshu-api.eshu.svc.cluster.local:8080"
+                - name: ESHU_MCP_URL
+                  value: "http://eshu-mcp-server.eshu.svc.cluster.local:8080"
                 - name: ESHU_API_TOKEN
                   valueFrom:
                     secretKeyRef:

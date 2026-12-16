@@ -102,6 +102,7 @@ export interface EshuSecurityFindingsPage {
   count?: number;
   limit?: number;
   offset?: number;
+  next_offset?: number | null;
   truncated?: boolean;
 }
 
@@ -311,6 +312,7 @@ export interface ListSecurityFindingsOptions {
   fixAvailable?: boolean;
   dedupedOnly?: boolean;
   resource?: string;
+  sort?: "severity_desc" | "last_seen_desc" | "event_count_desc";
   limit?: number;
   offset?: number;
 }
@@ -335,6 +337,7 @@ export interface ListSupplyChainImpactOptions {
 
 export interface EshuClientOptions {
   baseUrl?: string;
+  mcpUrl?: string;
   token?: string;
   timeoutMs?: number;
   fetchFn?: typeof fetch;
@@ -348,6 +351,7 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 
 export class EshuClient {
   private readonly baseUrl: string | null;
+  private readonly mcpUrl: string | null;
   private readonly token: string | null;
   private readonly timeoutMs: number;
   private readonly fetchFn: typeof fetch;
@@ -356,6 +360,9 @@ export class EshuClient {
     const envUrl = options.baseUrl ?? process.env.ESHU_URL ?? process.env.ESHU_API_URL ?? "";
     const trimmed = envUrl.trim().replace(/\/+$/, "").replace(/\/mcp\/message$/, "");
     this.baseUrl = trimmed ? trimmed : null;
+    const envMcpUrl = options.mcpUrl ?? process.env.ESHU_MCP_URL ?? "";
+    const trimmedMcp = envMcpUrl.trim().replace(/\/+$/, "").replace(/\/mcp\/message$/, "");
+    this.mcpUrl = trimmedMcp ? trimmedMcp : this.baseUrl;
     const envTok = options.token ?? process.env.ESHU_API_TOKEN ?? process.env.ESHU_TOKEN ?? "";
     this.token = envTok.trim() ? envTok.trim() : null;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -465,7 +472,8 @@ export class EshuClient {
     name: string,
     args: Record<string, unknown>,
   ): Promise<{ data: unknown; truth?: EshuTruthMeta }> {
-    if (!this.baseUrl) {
+    const targetMcpUrl = this.mcpUrl;
+    if (!targetMcpUrl) {
       throw new Error("ESHU_URL is not configured");
     }
     const invoke = async (
@@ -478,7 +486,7 @@ export class EshuClient {
         method: "tools/call",
         params: { name: toolName, arguments: toolArgs },
       };
-      const raw = await this.fetchJson(`${this.baseUrl}/mcp/message`, {
+      const raw = await this.fetchJson(`${targetMcpUrl}/mcp/message`, {
         method: "POST",
         headers: this.headers(),
         body: JSON.stringify(payload),
@@ -627,6 +635,10 @@ export class EshuClient {
     if (opts.resource) {
       query.set("resource", opts.resource);
       mcpArgs.resource = opts.resource;
+    }
+    if (opts.sort) {
+      query.set("sort", opts.sort);
+      mcpArgs.sort = opts.sort;
     }
     return this.callRestOrMcp<EshuSecurityFindingsPage>(
       "GET",

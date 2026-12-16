@@ -68,8 +68,9 @@ Subcommands:
 
 Eshu & config options:
   --eshu-url <url>            Eshu base URL (default: ESHU_URL / ESHU_API_URL)
+  --eshu-mcp-url <url>        Eshu MCP fallback base URL (default: ESHU_MCP_URL, else --eshu-url)
   --eshu-token <token>        Eshu Bearer token (default: ESHU_API_TOKEN / ESHU_TOKEN)
-  --timeout-ms <ms>           HTTP timeout per Eshu call in ms (default: 15000)
+  --timeout-ms <ms>           HTTP timeout per Eshu call in ms (default: 45000)
   --account-map <file.json>   JSON map of account ID -> alias (or ESHU_ACCOUNT_MAP_JSON)
   --github-org <org>          Default GitHub org for repo links (default: ESHU_GITHUB_ORG)
   --org-label <label>         Display label for Slack headers (default: ESHU_ORG_LABEL)
@@ -124,6 +125,7 @@ Options:
   --host <addr>               Bind address (default: 0.0.0.0)
   --signing-secret <secret>   Slack Signing Secret (default: SLACK_SIGNING_SECRET)
   --eshu-url <url>            Eshu base URL (default: ESHU_URL / ESHU_API_URL)
+  --eshu-mcp-url <url>        Eshu MCP fallback base URL (default: ESHU_MCP_URL, else --eshu-url)
   --eshu-token <token>        Eshu Bearer token (default: ESHU_API_TOKEN / ESHU_TOKEN)
   --timeout-ms <ms>           HTTP timeout per Eshu call in ms >= 500 (default: 20000)
   --account-map <file.json>   JSON map of account ID -> alias (or ESHU_ACCOUNT_MAP_JSON)
@@ -143,8 +145,9 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
   }
 
   let eshuUrl: string | undefined;
+  let eshuMcpUrl: string | undefined;
   let eshuToken: string | undefined;
-  let timeoutMs = 15_000;
+  let timeoutMs = 45_000;
   let accountMapFile: string | undefined;
   let githubOrg = process.env.ESHU_GITHUB_ORG?.trim() || undefined;
   let orgLabel = process.env.ESHU_ORG_LABEL?.trim() || undefined;
@@ -178,6 +181,9 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
       const arg = rest[i];
       if (arg === "--eshu-url") {
         eshuUrl = requireFlagValue(rest, i, arg);
+        i++;
+      } else if (arg === "--eshu-mcp-url") {
+        eshuMcpUrl = requireFlagValue(rest, i, arg);
         i++;
       } else if (arg === "--eshu-token") {
         eshuToken = requireFlagValue(rest, i, arg);
@@ -306,7 +312,7 @@ async function handleSecurity(argv: string[], io: CliIo): Promise<number> {
     return 2;
   }
 
-  const client = new EshuClient({ baseUrl: eshuUrl, token: eshuToken, timeoutMs });
+  const client = new EshuClient({ baseUrl: eshuUrl, mcpUrl: eshuMcpUrl, token: eshuToken, timeoutMs });
   if (!client.isConfigured()) {
     io.stderr("Error: ESHU_URL is not configured. Set ESHU_URL or pass --eshu-url <url>.\n");
     return 2;
@@ -592,6 +598,7 @@ async function handleBot(argv: string[], io: CliIo): Promise<number> {
   let host = "0.0.0.0";
   let signingSecret = process.env.SLACK_SIGNING_SECRET?.trim() ?? "";
   let eshuUrl: string | undefined;
+  let eshuMcpUrl: string | undefined;
   let eshuToken: string | undefined;
   let timeoutMs = 20_000;
   let accountMapFile: string | undefined;
@@ -612,6 +619,9 @@ async function handleBot(argv: string[], io: CliIo): Promise<number> {
         i++;
       } else if (arg === "--eshu-url") {
         eshuUrl = requireFlagValue(rest, i, arg);
+        i++;
+      } else if (arg === "--eshu-mcp-url") {
+        eshuMcpUrl = requireFlagValue(rest, i, arg);
         i++;
       } else if (arg === "--eshu-token") {
         eshuToken = requireFlagValue(rest, i, arg);
@@ -643,7 +653,7 @@ async function handleBot(argv: string[], io: CliIo): Promise<number> {
     return 2;
   }
 
-  const client = new EshuClient({ baseUrl: eshuUrl, token: eshuToken, timeoutMs });
+  const client = new EshuClient({ baseUrl: eshuUrl, mcpUrl: eshuMcpUrl, token: eshuToken, timeoutMs });
   if (!client.isConfigured()) {
     io.stderr("Error: ESHU_URL is not configured.\n");
     return 2;
