@@ -895,7 +895,7 @@ export function commitWatchState(stateFilePath: string, pendingSeenIds: readonly
   saveAlertState(stateFilePath, state);
 }
 
-const WATCH_MAX_CLOUD_PAGES = 5;
+const WATCH_MAX_CLOUD_PAGES = 25;
 const WATCH_CLOUD_PAGE_SIZE = 200;
 const WATCH_MAX_CODE_PAGES = 5;
 const WATCH_CODE_PAGE_SIZE = 100;
@@ -903,25 +903,48 @@ const WATCH_CODE_PAGE_SIZE = 100;
 async function fetchPagedCloudFindings(
   client: EshuClient,
   accountId: string | undefined,
+  cutoffMs: number,
   warnings: string[],
 ): Promise<{ findings: EshuCloudSecurityFinding[]; sources: Array<"eshu-http" | "eshu-mcp"> }> {
   const findings: EshuCloudSecurityFinding[] = [];
   const sources: Array<"eshu-http" | "eshu-mcp"> = [];
   let truncated = false;
+  let offset = 0;
   for (let page = 0; page < WATCH_MAX_CLOUD_PAGES; page++) {
     const res = await client.listSecurityFindings({
       category: "vulnerability",
       severity: "CRITICAL",
       status: "ACTIVE",
       accountId,
+      sort: "last_seen_desc",
       limit: WATCH_CLOUD_PAGE_SIZE,
-      offset: page * WATCH_CLOUD_PAGE_SIZE,
+      offset,
     });
     sources.push(res.source);
     const batch = res.data.findings ?? [];
     findings.push(...batch);
     truncated = Boolean(res.data.truncated);
     if (!truncated || batch.length === 0) break;
+
+    // Because rows are ordered last_seen_desc and first_seen_at <= last_seen_at,
+    // once every row on a page has last_seen_at older than cutoffMs, no later
+    // page can contain findings inside the watch window.
+    const allOlderThanCutoff = batch.every((row) => {
+      if (!row.last_seen_at) return false;
+      const ms = Date.parse(row.last_seen_at);
+      return Number.isFinite(ms) && ms < cutoffMs;
+    });
+    if (allOlderThanCutoff) {
+      truncated = false;
+      break;
+    }
+
+    const nextOffset =
+      typeof res.data.next_offset === "number" && res.data.next_offset > offset
+        ? res.data.next_offset
+        : offset + batch.length;
+    if (nextOffset <= offset) break;
+    offset = nextOffset;
   }
   if (truncated) {
     warnings.push(
@@ -1021,7 +1044,7 @@ export async function watchNewExposures(
     .filter(Boolean);
 
   const [cloudRes, kevRes, reachableRes] = await Promise.allSettled([
-    fetchPagedCloudFindings(client, singleAccountId, warnings),
+    fetchPagedCloudFindings(client, singleAccountId, cutoffMs, warnings),
     fetchPagedSupplyChainFindings(
       client,
       {

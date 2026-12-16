@@ -1232,4 +1232,141 @@ describe("Eshu-native security watch deduplication", () => {
     assert.match(rendered, /package\.json:27/);
     assert.match(rendered, /blob\/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\/package\.json#L27/);
   });
+
+  test("routes MCP fallback to mcpUrl instead of REST baseUrl when configured", async () => {
+    const calledUrls: string[] = [];
+    const client = new EshuClient({
+      baseUrl: "http://eshu-extracted-api.local:8080",
+      mcpUrl: "http://eshu-mcp-server.local:8080",
+      fetchFn: async (input) => {
+        const url = String(input);
+        calledUrls.push(url);
+        if (url.startsWith("http://eshu-extracted-api.local:8080/api/v0/")) {
+          return jsonResponse({ error: "timeout" }, 504);
+        }
+        if (url === "http://eshu-mcp-server.local:8080/mcp/message") {
+          return jsonResponse({
+            jsonrpc: "2.0",
+            id: 1,
+            result: { data: { findings: [], truncated: false } },
+          });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    const res = await client.listSupplyChainImpactFindings({ kev: true });
+    assert.equal(res.source, "eshu-mcp");
+    assert.ok(calledUrls.includes("http://eshu-mcp-server.local:8080/mcp/message"));
+    assert.ok(!calledUrls.includes("http://eshu-extracted-api.local:8080/mcp/message"));
+  });
+
+  test("paginates cloud findings via next_offset sorted by last_seen_desc and stops cleanly past cutoff", async () => {
+    const now = new Date("2026-12-16T12:00:00Z");
+    const requestedOffsets: number[] = [];
+    const requestedSorts: string[] = [];
+
+    const client = new EshuClient({
+      baseUrl: "http://eshu.test",
+      fetchFn: async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/api/v0/security/findings") {
+          const offset = Number(url.searchParams.get("offset") ?? "0");
+          requestedOffsets.push(offset);
+          requestedSorts.push(url.searchParams.get("sort") ?? "");
+          if (offset === 0) {
+            // Simulate a 256 KiB byte-budget trim returning 176 rows with next_offset=176 (< limit 200).
+            return jsonResponse({
+              data: {
+                findings: [
+                  {
+                    uid: "f-new-1",
+                    source_service: "inspector2",
+                    account_id: "111122223333",
+                    region: "us-east-1",
+                    finding_id: "f-new-1",
+                    severity_label: "CRITICAL",
+                    cve_id: "CVE-2026-10001",
+                    first_seen_at: "2026-12-16T11:00:00Z",
+                    last_seen_at: "2026-12-16T11:30:00Z",
+                    affected_resources: [{ resource_id: "i-1" }],
+                  },
+                ],
+                next_offset: 176,
+                truncated: true,
+              },
+            });
+          }
+          if (offset === 176) {
+            return jsonResponse({
+              data: {
+                findings: [
+                  {
+                    uid: "f-new-2",
+                    source_service: "inspector2",
+                    account_id: "111122223333",
+                    region: "us-east-1",
+                    finding_id: "f-new-2",
+                    severity_label: "CRITICAL",
+                    cve_id: "CVE-2026-10002",
+                    first_seen_at: "2026-12-16T08:00:00Z",
+                    last_seen_at: "2026-12-16T09:00:00Z",
+                    affected_resources: [{ resource_id: "i-2" }],
+                  },
+                ],
+                next_offset: 352,
+                truncated: true,
+              },
+            });
+          }
+          if (offset === 352) {
+            // Page entirely older than the 24h cutoff -> must stop cleanly with zero truncation warning.
+            return jsonResponse({
+              data: {
+                findings: [
+                  {
+                    uid: "f-old-1",
+                    source_service: "inspector2",
+                    account_id: "111122223333",
+                    region: "us-east-1",
+                    finding_id: "f-old-1",
+                    severity_label: "CRITICAL",
+                    cve_id: "CVE-2025-99999",
+                    first_seen_at: "2026-12-10T00:00:00Z",
+                    last_seen_at: "2026-12-14T00:00:00Z",
+                    affected_resources: [{ resource_id: "i-old" }],
+                  },
+                ],
+                next_offset: 528,
+                truncated: true,
+              },
+            });
+          }
+          return jsonResponse({ data: { findings: [], truncated: false } });
+        }
+        if (url.pathname === "/api/v0/supply-chain/impact/findings") {
+          return jsonResponse({ data: { findings: [], truncated: false } });
+        }
+        if (url.pathname.startsWith("/api/v0/security/cve/")) {
+          return jsonResponse({ data: { cve_id: "CVE-2026-10001", summary: {} } });
+        }
+        if (url.pathname === "/api/v0/ownership/resolve") {
+          return jsonResponse({ data: { results: [] } });
+        }
+        return jsonResponse({}, 404);
+      },
+    });
+
+    const runResult = await watchNewExposures(client, { now, windowHours: 24 });
+    assert.deepEqual(requestedOffsets, [0, 176, 352]);
+    assert.deepEqual(requestedSorts, ["last_seen_desc", "last_seen_desc", "last_seen_desc"]);
+    assert.deepEqual(
+      runResult.result.new_cloud_cves.map((c) => c.cve_id).sort(),
+      ["CVE-2026-10001", "CVE-2026-10002"],
+    );
+    assert.equal(
+      runResult.result.warnings.some((w) => w.includes("truncated")),
+      false,
+    );
+  });
 });
