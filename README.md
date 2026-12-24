@@ -14,7 +14,7 @@ src/
 │   ├── rss.ts              # RSS 2.0, Atom, and CISA KEV JSON feed parser + CVE extractor
 │   └── state.ts            # Deduplication state file helper
 ├── automations/
-│   └── security/           # Daily vulnerability digest & smart CVE bulletin filter
+│   └── security/           # Daily vulnerability digest, exposure watch & CVE bulletin filter
 ├── sinks/
 │   ├── slack.ts            # Slack Block Kit formatters, Incoming Webhooks, Bot chat.postMessage
 │   └── webhook.ts          # Generic JSON HTTP webhook sink (n8n, Zapier, Teams, PagerDuty)
@@ -88,7 +88,7 @@ npx eshu-automations security correlate CVE-2026-111497 --json
 
 ### 5. Interactive Slack Bot (`/eshu`)
 
-Runs a lightweight HTTP server (`POST /slack/commands`, `GET /healthz`) with Slack HMAC-SHA256 request signature verification and async `response_url` delivery:
+Runs a lightweight HTTP server (`POST /slack/commands`, `GET /healthz`, `GET /readyz`) with Slack HMAC-SHA256 request signature verification and async `response_url` delivery:
 
 ```bash
 export ESHU_URL="https://eshu.example.com"
@@ -107,7 +107,7 @@ Supported slash commands in Slack:
 ## Kubernetes Deployment
 
 Generic manifests live in [`deploy/k8s/`](deploy/k8s/):
-- [`deploy/k8s/cronjob-security-alerts.yaml`](deploy/k8s/cronjob-security-alerts.yaml) — daily digest + 2-hour bulletin filter `CronJob`s with an `account-map.json` `ConfigMap`
+- [`deploy/k8s/cronjob-security-alerts.yaml`](deploy/k8s/cronjob-security-alerts.yaml) — daily digest + 2-hour exposure watch `CronJob`s with an `account-map.json` `ConfigMap`
 - [`deploy/k8s/deployment-slack-bot.yaml`](deploy/k8s/deployment-slack-bot.yaml) — interactive `/eshu` Slack bot `Deployment` + `Service`
 
 ## Adding a New Automation or Sink
@@ -115,6 +115,14 @@ Generic manifests live in [`deploy/k8s/`](deploy/k8s/):
 1. **New automation:** add a module under `src/automations/<domain>/` that uses `EshuClient` and returns typed, sink-agnostic JSON.
 2. **New integration sink:** add a formatter/sender under `src/sinks/<tool>.ts` (e.g., Jira, PagerDuty, Microsoft Teams, Linear, Discord) and wire its flags in `src/cli.ts`.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup, TypeScript/test commands, and pull request guidelines.
+
+## Security
+
+Report vulnerabilities privately through [GitHub Private Vulnerability Reporting](https://github.com/eshu-hq/eshu/security/advisories/new). See the organization security policy in [SECURITY.md](https://github.com/eshu-hq/.github/blob/main/SECURITY.md).
+
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+MIT — see [LICENSE](LICENSE).
