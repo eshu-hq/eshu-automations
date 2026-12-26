@@ -1,8 +1,36 @@
 # eshu-automations
 
-Simple, deterministic, zero-runtime-dependency automations and integrations built on top of [Eshu](https://github.com/eshu-hq/eshu).
+`eshu-automations` turns security findings from [Eshu](https://github.com/eshu-hq/eshu) into alerts and summaries inside the tools engineering and security teams already check. Instead of watching dashboards or sorting through vendor advisories that do not apply to your systems, your team gets a daily summary, alerts only when a new risk affects your code or cloud resources, and quick answers inside Slack. Every workflow only reads data from Eshu and sends its results to Slack or other connected tools.
 
-Each automation calls Eshu's read-only REST API (`/api/v0/...`, with automatic fallback to Eshu MCP `/mcp/message`), produces clean structured JSON, and delivers formatted output to pluggable sinks (Slack Block Kit, generic JSON webhooks for n8n/Zapier/Teams/PagerDuty, or an interactive Slack slash-command bot).
+`eshu-automations` ships as a deterministic, zero-runtime-dependency Node.js CLI and HTTP server. Each workflow calls Eshu's read-only REST API (`/api/v0/...`), falls back automatically to Eshu MCP (`/mcp/message`) when a REST route is unavailable, produces structured JSON, and delivers output to Slack (Block Kit via Incoming Webhooks, Bot `chat.postMessage`, or `/eshu` slash commands) or generic JSON webhooks for tools such as n8n, Zapier, Microsoft Teams, or PagerDuty.
+
+```mermaid
+flowchart LR
+  eshu["Eshu REST (/api/v0) or MCP (/mcp/message)"]
+
+  subgraph automations["eshu-automations"]
+    digest["Daily digest"]
+    watch["Exposure watcher"]
+    filter["Bulletin filter"]
+    bot["Slack bot (/eshu)"]
+  end
+
+  slack["Slack (Webhook, Bot API, or /eshu)"]
+  webhook["Generic JSON webhook"]
+
+  eshu --> digest
+  eshu --> watch
+  eshu --> filter
+  eshu --> bot
+
+  digest --> slack
+  digest --> webhook
+  watch --> slack
+  watch --> webhook
+  filter --> slack
+  filter --> webhook
+  bot --> slack
+```
 
 ## Architecture
 
@@ -25,7 +53,7 @@ src/
 
 ## Quickstart
 
-Requires **Node.js 22+**.
+Requires Node.js 22+.
 
 ```bash
 npm install
@@ -35,7 +63,7 @@ npm test
 
 ### 1. Daily Vulnerability Digest
 
-Pulls newly observed Critical cloud CVEs (with batched `resolve_resource_owners` name hydration), active CISA KEV supply-chain findings, top ranked remediation actions, and unticketed exposures:
+Collects newly observed Critical cloud CVEs (with batched `resolve_resource_owners` name lookups), active CISA KEV supply-chain findings, top ranked remediation actions, and unticketed exposures:
 
 ```bash
 export ESHU_URL="https://eshu.example.com"
@@ -55,7 +83,7 @@ npx eshu-automations security digest --webhook-url https://hooks.example.com/esh
 
 ### 2. Eshu-Native Exposure Watcher (Recommended — Zero External RSS)
 
-Polls Eshu directly every 1–2 hours for net-new Critical cloud CVEs, active CISA KEV code findings, and reachable Critical supply-chain exposures. Persists alerted exposure keys in `--state-file` **only after** delivery succeeds, so repeat runs never re-send the previous Slack message and stay silent when nothing is new:
+Polls Eshu directly on a schedule (for example, every 1–2 hours) for net-new Critical cloud CVEs, active CISA KEV code findings, and reachable Critical supply-chain exposures. It writes alerted exposure keys to `--state-file` only after delivery succeeds, so repeat runs do not resend earlier alerts and stay quiet when nothing changed:
 
 ```bash
 # Seed baseline state on first rollout without posting historical findings
@@ -70,9 +98,9 @@ npx eshu-automations security watch \
   --state-file ./watch-state.json
 ```
 
-### 3. Smart External Bulletin Filter (Optional — Bring Your Own RSS/Atom/JSON Feed)
+### 3. External Bulletin Filter (Optional — Bring Your Own RSS/Atom/JSON Feed)
 
-If you still subscribe to a custom vendor security RSS/Atom/JSON feed outside Eshu's native NVD/OSV/GHSA/KEV collectors, `filter-feed` correlates every mentioned CVE against Eshu (`GET /api/v0/security/cve/{cve_id}/correlation`), silently drops zero-impact bulletins, and alerts only when your repositories, images, or cloud resources are affected:
+If you also follow a custom vendor RSS, Atom, or JSON security feed outside Eshu's built-in NVD, OSV, GHSA, and KEV collectors, `filter-feed` checks every mentioned CVE against Eshu (`GET /api/v0/security/cve/{cve_id}/correlation`), drops bulletins with zero impact, and alerts only when your repositories, images, or cloud resources are affected:
 
 ```bash
 npx eshu-automations security filter-feed \
@@ -82,13 +110,15 @@ npx eshu-automations security filter-feed \
 
 ### 4. On-Demand CVE Correlation
 
+Checks a single CVE across code, container images, cloud findings, and toxic hosts:
+
 ```bash
 npx eshu-automations security correlate CVE-2026-111497 --json
 ```
 
 ### 5. Interactive Slack Bot (`/eshu`)
 
-Runs a lightweight HTTP server (`POST /slack/commands`, `GET /healthz`, `GET /readyz`) with Slack HMAC-SHA256 request signature verification and async `response_url` delivery:
+Runs an HTTP server (`POST /slack/commands`, `GET /healthz`, `GET /readyz`) that verifies Slack HMAC-SHA256 request signatures and posts results asynchronously to Slack's `response_url`:
 
 ```bash
 export ESHU_URL="https://eshu.example.com"
@@ -99,21 +129,21 @@ npx eshu-automations bot slack --port 3000
 ```
 
 Supported slash commands in Slack:
-- `/eshu cve CVE-2026-111497` — end-to-end CVE correlation across code, images, cloud, and toxic hosts
-- `/eshu digest` — on-demand 24h vulnerability digest
-- `/eshu actions` — top 5 ranked remediation actions
-- `/eshu posture` — cloud posture, toxic hosts, and collector health
+- `/eshu cve CVE-2026-111497` — correlate a CVE across code, images, cloud findings, and toxic hosts
+- `/eshu digest` — run the 24-hour vulnerability digest on demand
+- `/eshu actions` — show the top 5 ranked remediation actions
+- `/eshu posture` — show cloud posture, toxic hosts, and collector health
 
 ## Kubernetes Deployment
 
 Generic manifests live in [`deploy/k8s/`](deploy/k8s/):
-- [`deploy/k8s/cronjob-security-alerts.yaml`](deploy/k8s/cronjob-security-alerts.yaml) — daily digest + 2-hour exposure watch `CronJob`s with an `account-map.json` `ConfigMap`
-- [`deploy/k8s/deployment-slack-bot.yaml`](deploy/k8s/deployment-slack-bot.yaml) — interactive `/eshu` Slack bot `Deployment` + `Service`
+- [`deploy/k8s/cronjob-security-alerts.yaml`](deploy/k8s/cronjob-security-alerts.yaml) — daily digest and 2-hour exposure watch `CronJob`s with an `account-map.json` `ConfigMap`
+- [`deploy/k8s/deployment-slack-bot.yaml`](deploy/k8s/deployment-slack-bot.yaml) — interactive `/eshu` Slack bot `Deployment` and `Service`
 
 ## Adding a New Automation or Sink
 
 1. **New automation:** add a module under `src/automations/<domain>/` that uses `EshuClient` and returns typed, sink-agnostic JSON.
-2. **New integration sink:** add a formatter/sender under `src/sinks/<tool>.ts` (e.g., Jira, PagerDuty, Microsoft Teams, Linear, Discord) and wire its flags in `src/cli.ts`.
+2. **New integration sink:** add a formatter/sender under `src/sinks/<tool>.ts` (for example, Jira, PagerDuty, Microsoft Teams, Linear, or Discord) and wire its flags in `src/cli.ts`.
 
 ## Contributing
 
