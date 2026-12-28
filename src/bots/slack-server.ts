@@ -3,14 +3,14 @@
 
 import crypto from "node:crypto";
 import http from "node:http";
-import type { AutomationConfig } from "../config";
-import { buildDailyVulnerabilityDigest } from "../automations/security/alerts";
-import { EshuClient } from "../eshu-client";
+import type { AutomationConfig } from "../config.js";
+import { buildDailyVulnerabilityDigest } from "../automations/security/alerts.js";
+import { EshuClient } from "../eshu-client.js";
 import {
   formatCveCorrelationSlack,
   formatDailyDigestSlack,
   type SlackMessagePayload,
-} from "../sinks/slack";
+} from "../sinks/slack.js";
 
 const MAX_BODY_BYTES = 128 * 1024;
 const MAX_TIMESTAMP_DRIFT_SECONDS = 300;

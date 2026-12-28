@@ -9,10 +9,10 @@ import {
   filterBulletinFeed,
   hasObservedImpact,
   watchNewExposures,
-} from "./automations/security/alerts";
-import { createSlackBotServer } from "./bots/slack-server";
-import { loadAccountMap, type AutomationConfig } from "./config";
-import { EshuClient } from "./eshu-client";
+} from "./automations/security/alerts.js";
+import { createSlackBotServer } from "./bots/slack-server.js";
+import { loadAccountMap, type AutomationConfig } from "./config.js";
+import { EshuClient } from "./eshu-client.js";
 import {
   formatCveCorrelationSlack,
   formatDailyDigestSlack,
@@ -21,8 +21,8 @@ import {
   postSlackBotMessage,
   postSlackWebhook,
   type SlackMessagePayload,
-} from "./sinks/slack";
-import { postJsonWebhook } from "./sinks/webhook";
+} from "./sinks/slack.js";
+import { postJsonWebhook } from "./sinks/webhook.js";
 
 export interface CliIo {
   stdout: (s: string) => void;
