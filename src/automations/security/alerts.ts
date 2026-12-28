@@ -2,16 +2,16 @@
 // Copyright (c) 2026 eshu-hq
 
 import fs from "node:fs";
-import { resolveAccountId, type AutomationConfig } from "../../config";
-import { parseBulletinFeed } from "../../core/rss";
-import { loadAlertState, saveAlertState } from "../../core/state";
+import { resolveAccountId, type AutomationConfig } from "../../config.js";
+import { parseBulletinFeed } from "../../core/rss.js";
+import { loadAlertState, saveAlertState } from "../../core/state.js";
 import {
   EshuClient,
   type EshuCloudSecurityFinding,
   type EshuCveCorrelation,
   type EshuFileContentSearchHit,
   type EshuResolvedResourceOwner,
-} from "../../eshu-client";
+} from "../../eshu-client.js";
 import type {
   CodeLocationRef,
   DailyVulnerabilityDigest,
@@ -21,7 +21,7 @@ import type {
   MatchedBulletin,
   NewCloudCveGroup,
   SecurityWatchResult,
-} from "./types";
+} from "./types.js";
 
 export function hasObservedImpact(corr: EshuCveCorrelation): boolean {
   const s = corr.summary;

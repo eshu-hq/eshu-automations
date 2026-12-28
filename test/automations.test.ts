@@ -14,17 +14,17 @@ import {
   commitWatchState,
   filterBulletinFeed,
   watchNewExposures,
-} from "../src/automations/security/alerts";
+} from "../src/automations/security/alerts.js";
 import {
   createSlackBotServer,
   executeSlashCommand,
   verifySlackSignature,
-} from "../src/bots/slack-server";
-import { run } from "../src/cli";
-import { formatAccount, loadAccountMap, resolveAccountId } from "../src/config";
-import { extractCveIds, parseBulletinFeed } from "../src/core/rss";
-import { loadAlertState } from "../src/core/state";
-import { EshuClient } from "../src/eshu-client";
+} from "../src/bots/slack-server.js";
+import { run } from "../src/cli.js";
+import { formatAccount, loadAccountMap, resolveAccountId } from "../src/config.js";
+import { extractCveIds, parseBulletinFeed } from "../src/core/rss.js";
+import { loadAlertState } from "../src/core/state.js";
+import { EshuClient } from "../src/eshu-client.js";
 import {
   formatCveCorrelationSlack,
   formatDailyDigestSlack,
@@ -32,8 +32,8 @@ import {
   formatSecurityWatchSlack,
   postSlackBotMessage,
   postSlackWebhook,
-} from "../src/sinks/slack";
-import { postJsonWebhook } from "../src/sinks/webhook";
+} from "../src/sinks/slack.js";
+import { postJsonWebhook } from "../src/sinks/webhook.js";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return {

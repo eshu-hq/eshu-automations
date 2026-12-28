@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 eshu-hq
 
-import { formatAccount, type AutomationConfig } from "../config";
+import { formatAccount, type AutomationConfig } from "../config.js";
 import type {
   CodeLocationRef,
   DailyVulnerabilityDigest,
@@ -10,8 +10,8 @@ import type {
   HydratedCloudResourceRef,
   MatchedBulletin,
   SecurityWatchResult,
-} from "../automations/security/types";
-import type { EshuCveCorrelation } from "../eshu-client";
+} from "../automations/security/types.js";
+import type { EshuCveCorrelation } from "../eshu-client.js";
 
 export interface SlackBlock {
   type: "header" | "section" | "divider" | "context";

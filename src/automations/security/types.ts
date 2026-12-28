@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 eshu-hq
 
-import type { BulletinItem } from "../../core/rss";
+import type { BulletinItem } from "../../core/rss.js";
 import type {
   EshuCveCorrelation,
   EshuRankedRemediationAction,
   EshuSupplyChainFinding,
   EshuUnticketedExposure,
-} from "../../eshu-client";
+} from "../../eshu-client.js";
 
 export interface CodeLocationRef {
   relative_path: string;
