@@ -375,7 +375,7 @@ describe("buildDailyVulnerabilityDigest + EC2 name hydration + sinks", () => {
       if (url.includes("/api/v0/supply-chain/impact/findings")) {
         return jsonResponse({ error: "not_mounted" }, 404);
       }
-      if (url.includes("/mcp/message")) {
+      if (url.includes("/mcp")) {
         const body = JSON.parse(String(init?.body ?? "{}")) as { params?: { name?: string } };
         if (body.params?.name === "list_supply_chain_impact_findings") {
           return jsonResponse({
@@ -1244,7 +1244,7 @@ describe("Eshu-native security watch deduplication", () => {
         if (url.startsWith("http://eshu-extracted-api.local:8080/api/v0/")) {
           return jsonResponse({ error: "timeout" }, 504);
         }
-        if (url === "http://eshu-mcp-server.local:8080/mcp/message") {
+        if (url === "http://eshu-mcp-server.local:8080/mcp") {
           return jsonResponse({
             jsonrpc: "2.0",
             id: 1,
@@ -1257,8 +1257,8 @@ describe("Eshu-native security watch deduplication", () => {
 
     const res = await client.listSupplyChainImpactFindings({ kev: true });
     assert.equal(res.source, "eshu-mcp");
-    assert.ok(calledUrls.includes("http://eshu-mcp-server.local:8080/mcp/message"));
-    assert.ok(!calledUrls.includes("http://eshu-extracted-api.local:8080/mcp/message"));
+    assert.ok(calledUrls.includes("http://eshu-mcp-server.local:8080/mcp"));
+    assert.ok(!calledUrls.includes("http://eshu-extracted-api.local:8080/mcp"));
   });
 
   test("paginates cloud findings via next_offset sorted by last_seen_desc and stops cleanly past cutoff", async () => {
@@ -1383,7 +1383,7 @@ describe("Eshu-native security watch deduplication", () => {
           // Force MCP fallback for security findings pagination.
           return jsonResponse({ error: "unavailable" }, 503);
         }
-        if (url === "http://eshu-mcp.test/mcp/message") {
+        if (url === "http://eshu-mcp.test/mcp") {
           const body = JSON.parse(String(init?.body ?? "{}")) as {
             params?: { name?: string; arguments?: Record<string, unknown> };
           };

@@ -5,7 +5,7 @@
  * Standalone, zero-dependency, read-only Eshu HTTP REST & MCP client.
  *
  * Calls Eshu's REST endpoints (`/api/v0/...`) first and automatically falls
- * back to Eshu MCP (`POST /mcp/message`, direct or router `call_tool` facade)
+ * back to Eshu MCP (`POST /mcp`, Streamable HTTP; direct or router `call_tool` facade)
  * when a REST route is unavailable.
  */
 
@@ -358,10 +358,10 @@ export class EshuClient {
 
   constructor(options: EshuClientOptions = {}) {
     const envUrl = options.baseUrl ?? process.env.ESHU_URL ?? process.env.ESHU_API_URL ?? "";
-    const trimmed = envUrl.trim().replace(/\/+$/, "").replace(/\/mcp\/message$/, "");
+    const trimmed = envUrl.trim().replace(/\/+$/, "").replace(/\/mcp(?:\/message)?$/, "");
     this.baseUrl = trimmed ? trimmed : null;
     const envMcpUrl = options.mcpUrl ?? process.env.ESHU_MCP_URL ?? "";
-    const trimmedMcp = envMcpUrl.trim().replace(/\/+$/, "").replace(/\/mcp\/message$/, "");
+    const trimmedMcp = envMcpUrl.trim().replace(/\/+$/, "").replace(/\/mcp(?:\/message)?$/, "");
     this.mcpUrl = trimmedMcp ? trimmedMcp : this.baseUrl;
     const envTok = options.token ?? process.env.ESHU_API_TOKEN ?? process.env.ESHU_TOKEN ?? "";
     this.token = envTok.trim() ? envTok.trim() : null;
@@ -486,7 +486,7 @@ export class EshuClient {
         method: "tools/call",
         params: { name: toolName, arguments: toolArgs },
       };
-      const raw = await this.fetchJson(`${targetMcpUrl}/mcp/message`, {
+      const raw = await this.fetchJson(`${targetMcpUrl}/mcp`, {
         method: "POST",
         headers: this.headers(),
         body: JSON.stringify(payload),
