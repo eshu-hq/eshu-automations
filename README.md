@@ -2,11 +2,11 @@
 
 `eshu-automations` turns security findings from [Eshu](https://github.com/eshu-hq/eshu) into alerts and summaries inside the tools engineering and security teams already check. Instead of watching dashboards or sorting through vendor advisories that do not apply to your systems, your team gets a daily summary, alerts only when a new risk affects your code or cloud resources, and quick answers inside Slack. Every workflow only reads data from Eshu and sends its results to Slack or other connected tools.
 
-`eshu-automations` ships as a deterministic, zero-runtime-dependency Node.js CLI and HTTP server. Each workflow calls Eshu's read-only REST API (`/api/v0/...`), falls back automatically to Eshu MCP (`/mcp/message`) when a REST route is unavailable, produces structured JSON, and delivers output to Slack (Block Kit via Incoming Webhooks, Bot `chat.postMessage`, or `/eshu` slash commands) or generic JSON webhooks for tools such as n8n, Zapier, Microsoft Teams, or PagerDuty.
+`eshu-automations` ships as a deterministic, zero-runtime-dependency Node.js CLI and HTTP server. Each workflow calls Eshu's read-only REST API (`/api/v0/...`), falls back automatically to Eshu MCP (`POST /mcp`, Streamable HTTP) when a REST route is unavailable, produces structured JSON, and delivers output to Slack (Block Kit via Incoming Webhooks, Bot `chat.postMessage`, or `/eshu` slash commands) or generic JSON webhooks for tools such as n8n, Zapier, Microsoft Teams, or PagerDuty.
 
 ```mermaid
 flowchart LR
-  eshu["Eshu REST (/api/v0) or MCP (/mcp/message)"]
+  eshu["Eshu REST (/api/v0) or MCP (/mcp)"]
 
   subgraph automations["eshu-automations"]
     digest["Daily digest"]
@@ -137,7 +137,7 @@ Supported slash commands in Slack:
 ## Kubernetes Deployment
 
 Generic manifests live in [`deploy/k8s/`](deploy/k8s/):
-- [`deploy/k8s/cronjob-security-alerts.yaml`](deploy/k8s/cronjob-security-alerts.yaml) — daily digest and 2-hour exposure watch `CronJob`s with an `account-map.json` `ConfigMap`
+- [`deploy/k8s/cronjob-security-alerts.yaml`](deploy/k8s/cronjob-security-alerts.yaml) — daily digest and 2-hour exposure watch `CronJob`s with an `account-map.json` `ConfigMap` (defaults to ClusterIP port `8080`; Docker Compose exposes `eshu-mcp` on `8081`)
 - [`deploy/k8s/deployment-slack-bot.yaml`](deploy/k8s/deployment-slack-bot.yaml) — interactive `/eshu` Slack bot `Deployment` and `Service`
 
 ## Adding a New Automation or Sink
