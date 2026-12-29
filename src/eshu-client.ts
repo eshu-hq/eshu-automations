@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 eshu-hq
 
+import {
+  buildOutboundTraceHeaders,
+  classifyError,
+  MetricsRegistry,
+  startChildSpanContext,
+  StructuredLogger,
+  type EshuOperationLabel,
+  type EshuTransportLabel,
+  type TraceContext,
+} from "./telemetry/index.js";
+
 /**
  * Standalone, zero-dependency, read-only Eshu HTTP REST & MCP client.
  *
@@ -341,9 +352,46 @@ export interface EshuClientOptions {
   token?: string;
   timeoutMs?: number;
   fetchFn?: typeof fetch;
+  logger?: StructuredLogger;
+  metrics?: MetricsRegistry;
+  traceContext?: TraceContext;
+}
+
+export class EshuHttpError extends Error {
+  public readonly status: number;
+  public readonly transport: EshuTransportLabel;
+  public readonly operation: EshuOperationLabel;
+
+  constructor(
+    status: number,
+    transport: EshuTransportLabel,
+    operation: EshuOperationLabel,
+    url: string,
+  ) {
+    super(`HTTP ${status} from ${url}`);
+    this.name = "EshuHttpError";
+    this.status = status;
+    this.transport = transport;
+    this.operation = operation;
+  }
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+
+const MCP_TOOL_TO_OPERATION: Readonly<Record<string, EshuOperationLabel>> = {
+  get_devsecops_posture: "get_security_posture",
+  list_security_findings: "list_security_findings",
+  list_supply_chain_impact_findings: "list_supply_chain_impact_findings",
+  correlate_cve_end_to_end: "correlate_cve_end_to_end",
+  rank_remediation_actions: "rank_remediation_actions",
+  get_security_remediation_progress: "get_security_remediation_progress",
+  resolve_resource_owners: "resolve_resource_owners",
+  search_file_content: "search_file_content",
+};
+
+function toOperationLabel(mcpTool: string): EshuOperationLabel {
+  return MCP_TOOL_TO_OPERATION[mcpTool] ?? "other";
+}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -355,6 +403,9 @@ export class EshuClient {
   private readonly token: string | null;
   private readonly timeoutMs: number;
   private readonly fetchFn: typeof fetch;
+  private readonly logger: StructuredLogger;
+  private readonly metrics: MetricsRegistry;
+  private readonly traceContext?: TraceContext;
 
   constructor(options: EshuClientOptions = {}) {
     const envUrl = options.baseUrl ?? process.env.ESHU_URL ?? process.env.ESHU_API_URL ?? "";
@@ -367,16 +418,35 @@ export class EshuClient {
     this.token = envTok.trim() ? envTok.trim() : null;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.fetchFn = options.fetchFn ?? fetch;
+    this.traceContext = options.traceContext;
+    this.metrics = options.metrics ?? new MetricsRegistry({ runtimeRole: "automation" });
+    const secretList = this.token ? [this.token] : [];
+    this.logger = options.logger
+      ? options.logger.child({ component: "eshu-client", redactSecrets: secretList })
+      : new StructuredLogger({
+          component: "eshu-client",
+          runtimeRole: "automation",
+          redactSecrets: secretList,
+        });
   }
 
   public isConfigured(): boolean {
     return this.baseUrl !== null;
   }
 
-  private headers(): Record<string, string> {
+  public getMetricsRegistry(): MetricsRegistry {
+    return this.metrics;
+  }
+
+  public getRedactSecrets(): readonly string[] {
+    return this.token ? [this.token] : [];
+  }
+
+  private headers(traceCtx: TraceContext): Record<string, string> {
     const h: Record<string, string> = {
       Accept: "application/json, text/event-stream",
       "Content-Type": "application/json",
+      ...buildOutboundTraceHeaders(traceCtx),
     };
     if (this.token) {
       h["Authorization"] = `Bearer ${this.token}`;
@@ -384,13 +454,18 @@ export class EshuClient {
     return h;
   }
 
-  private async fetchJson(url: string, init: RequestInit): Promise<unknown> {
+  private async fetchJson(
+    url: string,
+    init: RequestInit,
+    transport: EshuTransportLabel,
+    operation: EshuOperationLabel,
+  ): Promise<unknown> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
       const res = await this.fetchFn(url, { ...init, signal: controller.signal });
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status} from ${url}`);
+        throw new EshuHttpError(res.status, transport, operation, url);
       }
       const contentType = res.headers?.get?.("content-type") ?? "";
       if (contentType.includes("text/event-stream") && typeof res.text === "function") {
@@ -471,6 +546,8 @@ export class EshuClient {
   private async callMcpEnvelope(
     name: string,
     args: Record<string, unknown>,
+    operation: EshuOperationLabel,
+    spanCtx: TraceContext,
   ): Promise<{ data: unknown; truth?: EshuTruthMeta }> {
     const targetMcpUrl = this.mcpUrl;
     if (!targetMcpUrl) {
@@ -479,6 +556,7 @@ export class EshuClient {
     const invoke = async (
       toolName: string,
       toolArgs: Record<string, unknown>,
+      callSpan: TraceContext,
     ): Promise<{ data: unknown; truth?: EshuTruthMeta }> => {
       const payload = {
         jsonrpc: "2.0",
@@ -486,20 +564,25 @@ export class EshuClient {
         method: "tools/call",
         params: { name: toolName, arguments: toolArgs },
       };
-      const raw = await this.fetchJson(`${targetMcpUrl}/mcp`, {
-        method: "POST",
-        headers: this.headers(),
-        body: JSON.stringify(payload),
-      });
+      const raw = await this.fetchJson(
+        `${targetMcpUrl}/mcp`,
+        {
+          method: "POST",
+          headers: this.headers(callSpan),
+          body: JSON.stringify(payload),
+        },
+        "mcp",
+        operation,
+      );
       return this.parseMcpEnvelope(raw);
     };
 
     try {
-      return await invoke(name, args);
+      return await invoke(name, args, spanCtx);
     } catch (directErr) {
       if (name !== "call_tool") {
         try {
-          return await invoke("call_tool", { name, arguments: args });
+          return await invoke("call_tool", { name, arguments: args }, startChildSpanContext(spanCtx));
         } catch (routerErr) {
           if (routerErr instanceof Error && routerErr.message.startsWith("Eshu tool error:")) {
             throw routerErr;
@@ -521,17 +604,37 @@ export class EshuClient {
     if (!this.baseUrl) {
       throw new Error("ESHU_URL is not configured");
     }
+    const operation = toOperationLabel(mcpTool);
     const qs = query.toString() ? `?${query.toString()}` : "";
+    const restSpan = startChildSpanContext(this.traceContext);
+    const restStart = performance.now();
     let restErr: unknown;
     try {
-      const raw = await this.fetchJson(`${this.baseUrl}${restPath}${qs}`, {
-        method,
-        headers: this.headers(),
-        body: method === "POST" ? JSON.stringify(body ?? {}) : undefined,
-      });
+      const raw = await this.fetchJson(
+        `${this.baseUrl}${restPath}${qs}`,
+        {
+          method,
+          headers: this.headers(restSpan),
+          body: method === "POST" ? JSON.stringify(body ?? {}) : undefined,
+        },
+        "rest",
+        operation,
+      );
       if (isRecord(raw) && raw.error) {
         throw new Error(`Eshu API error: ${JSON.stringify(raw.error)}`);
       }
+      const restDurationSec = (performance.now() - restStart) / 1000;
+      this.metrics.observeEshuApiRequest("rest", operation, "succeeded", restDurationSec);
+      this.logger.debug(
+        "Eshu REST request completed",
+        {
+          event_name: "eshu.api.request.completed",
+          transport: "rest",
+          operation,
+          duration_ms: Math.round(restDurationSec * 1000),
+        },
+        restSpan,
+      );
       if (isRecord(raw) && "data" in raw) {
         return {
           source: "eshu-http",
@@ -542,16 +645,60 @@ export class EshuClient {
       return { source: "eshu-http", data: raw as T };
     } catch (err) {
       restErr = err;
+      const restDurationSec = (performance.now() - restStart) / 1000;
+      this.metrics.observeEshuApiRequest("rest", operation, "failed", restDurationSec);
+      const { errorClass, httpStatus } = classifyError(err);
+      this.logger.warn(
+        "Eshu REST request failed; falling back to MCP",
+        {
+          event_name: "eshu.api.rest_fallback",
+          transport: "rest",
+          operation,
+          duration_ms: Math.round(restDurationSec * 1000),
+          error_class: errorClass,
+          ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
+        },
+        restSpan,
+      );
     }
 
+    const mcpSpan = startChildSpanContext(this.traceContext ?? restSpan);
+    const mcpStart = performance.now();
     try {
-      const mcp = await this.callMcpEnvelope(mcpTool, mcpArgs);
+      const mcp = await this.callMcpEnvelope(mcpTool, mcpArgs, operation, mcpSpan);
+      const mcpDurationSec = (performance.now() - mcpStart) / 1000;
+      this.metrics.observeEshuApiRequest("mcp", operation, "succeeded", mcpDurationSec);
+      this.logger.debug(
+        "Eshu MCP request completed",
+        {
+          event_name: "eshu.api.request.completed",
+          transport: "mcp",
+          operation,
+          duration_ms: Math.round(mcpDurationSec * 1000),
+        },
+        mcpSpan,
+      );
       return {
         source: "eshu-mcp",
         data: mcp.data as T,
         truth: mcp.truth,
       };
     } catch (mcpErr) {
+      const mcpDurationSec = (performance.now() - mcpStart) / 1000;
+      this.metrics.observeEshuApiRequest("mcp", operation, "failed", mcpDurationSec);
+      const { errorClass, httpStatus } = classifyError(mcpErr);
+      this.logger.error(
+        "Eshu API request failed across REST and MCP",
+        {
+          event_name: "eshu.api.request.failed",
+          transport: "mcp",
+          operation,
+          duration_ms: Math.round(mcpDurationSec * 1000),
+          error_class: errorClass,
+          ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
+        },
+        mcpSpan,
+      );
       const rMsg = restErr instanceof Error ? restErr.message : String(restErr);
       const mMsg = mcpErr instanceof Error ? mcpErr.message : String(mcpErr);
       throw new Error(
