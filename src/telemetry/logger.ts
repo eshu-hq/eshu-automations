@@ -66,6 +66,8 @@ const FORBIDDEN_KEY_TOKENS = new Set([
 const FORBIDDEN_KEY_STEMS_PATTERN =
   /(?:rawtext|commandtext|usertext|slashtext|rawbody|payload|token|apikey|secret|password|passwd|credential|authorization|authheader|signature|cookie|responseurl|webhookurl)/;
 
+const SAFE_TEXT_COMPOUND_KEYS = new Set(["context", "tracecontext"]);
+
 export function isForbiddenLogKey(key: string): boolean {
   const split = key
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
@@ -78,7 +80,10 @@ export function isForbiddenLogKey(key: string): boolean {
     }
   }
   const compact = tokens.join("");
-  return FORBIDDEN_KEY_STEMS_PATTERN.test(compact);
+  if (FORBIDDEN_KEY_STEMS_PATTERN.test(compact)) {
+    return true;
+  }
+  return compact.includes("text") && !SAFE_TEXT_COMPOUND_KEYS.has(compact);
 }
 
 const SECRET_VALUE_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> = [

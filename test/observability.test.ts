@@ -126,6 +126,7 @@ describe("StructuredLogger canonical JSON schema and redaction", () => {
         raw_text: canaryCommandText,
         text: canaryCommandText,
         myText: canaryCommandText,
+        mytext: canaryCommandText,
         myToken: canaryToken,
         mySecretValue: canarySigningSecret,
         authorization: `Bearer ${canaryToken}`,
@@ -135,6 +136,7 @@ describe("StructuredLogger canonical JSON schema and redaction", () => {
           token: canaryToken,
           myToken: canaryToken,
           myText: canaryCommandText,
+          mytext: canaryCommandText,
           mySecretValue: canarySigningSecret,
           command_text: canaryCommandText,
           safe_key: "safe-value",
@@ -169,6 +171,7 @@ describe("StructuredLogger canonical JSON schema and redaction", () => {
     assert.equal(parsed.raw_text, undefined);
     assert.equal(parsed.text, undefined);
     assert.equal(parsed.myText, undefined);
+    assert.equal(parsed.mytext, undefined);
     assert.equal(parsed.myToken, undefined);
     assert.equal(parsed.mySecretValue, undefined);
     assert.equal(parsed.authorization, undefined);
@@ -178,6 +181,7 @@ describe("StructuredLogger canonical JSON schema and redaction", () => {
       token: "[REDACTED]",
       myToken: "[REDACTED]",
       myText: "[REDACTED]",
+      mytext: "[REDACTED]",
       mySecretValue: "[REDACTED]",
       command_text: "[REDACTED]",
       safe_key: "safe-value",
