@@ -36,8 +36,12 @@ flowchart LR
 
 ```text
 src/
-├── eshu-client.ts          # Shared read-only Eshu REST + MCP client
+├── eshu-client.ts          # Shared read-only Eshu REST + MCP client (W3C traceparent + metrics)
 ├── config.ts               # Org-agnostic config (account aliases, GitHub org, labels)
+├── telemetry/
+│   ├── trace.ts            # W3C traceparent/tracestate propagation via AsyncLocalStorage
+│   ├── logger.ts           # Redacted canonical JSON logger (Eshu schema)
+│   └── metrics.ts          # Zero-dependency Prometheus text exposition registry
 ├── core/
 │   ├── rss.ts              # RSS 2.0, Atom, and CISA KEV JSON feed parser + CVE extractor
 │   └── state.ts            # Deduplication state file helper
@@ -47,7 +51,7 @@ src/
 │   ├── slack.ts            # Slack Block Kit formatters, Incoming Webhooks, Bot chat.postMessage
 │   └── webhook.ts          # Generic JSON HTTP webhook sink (n8n, Zapier, Teams, PagerDuty)
 ├── bots/
-│   └── slack-server.ts     # Interactive `/eshu` Slack slash-command server (HMAC-SHA256 verified)
+│   └── slack-server.ts     # Interactive `/eshu` Slack slash-command server + /metrics
 └── cli.ts                  # Unified CLI entrypoint
 ```
 
@@ -118,7 +122,7 @@ npx eshu-automations security correlate CVE-2026-111497 --json
 
 ### 5. Interactive Slack Bot (`/eshu`)
 
-Runs an HTTP server (`POST /slack/commands`, `GET /healthz`, `GET /readyz`) that verifies Slack HMAC-SHA256 request signatures and posts results asynchronously to Slack's `response_url`:
+Runs an HTTP server (`POST /slack/commands`, `GET /metrics`, `GET /healthz`, `GET /readyz`) that verifies Slack HMAC-SHA256 request signatures, emits redacted canonical JSON logs, propagates W3C `traceparent` headers to Eshu, and posts results asynchronously to Slack's `response_url`:
 
 ```bash
 export ESHU_URL="https://eshu.example.com"
@@ -133,6 +137,10 @@ Supported slash commands in Slack:
 - `/eshu digest` — run the 24-hour vulnerability digest on demand
 - `/eshu actions` — show the top 5 ranked remediation actions
 - `/eshu posture` — show cloud posture, toxic hosts, and collector health
+
+## Observability & Telemetry
+
+`eshu-automations` exposes Prometheus metrics (`GET /metrics` on the Slack bot server), propagates W3C `traceparent`/`tracestate` headers on all outbound `EshuClient` REST and MCP calls, and emits redacted canonical JSON logs to `stderr`. See [`docs/reference/telemetry.md`](docs/reference/telemetry.md) for the full metric catalog, log schema, redaction invariants, and environment variables.
 
 ## Kubernetes Deployment
 

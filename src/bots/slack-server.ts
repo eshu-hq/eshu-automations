@@ -11,9 +11,25 @@ import {
   formatDailyDigestSlack,
   type SlackMessagePayload,
 } from "../sinks/slack.js";
+import {
+  classifyError,
+  MetricsRegistry,
+  PROMETHEUS_CONTENT_TYPE,
+  redactSensitiveText,
+  runWithTraceContext,
+  startRootTraceContext,
+  StructuredLogger,
+  type BotOutcomeLabel,
+  type BotRouteLabel,
+  type LogSeverityText,
+  type SlashCommandLabel,
+  type StatusClassLabel,
+} from "../telemetry/index.js";
 
 const MAX_BODY_BYTES = 128 * 1024;
 const MAX_TIMESTAMP_DRIFT_SECONDS = 300;
+
+export type LegacyLoggerSink = Pick<Console, "info" | "error">;
 
 export interface SlackBotServerOptions {
   client: EshuClient;
@@ -22,7 +38,9 @@ export interface SlackBotServerOptions {
   port?: number;
   host?: string;
   fetchFn?: typeof fetch;
-  logger?: Pick<Console, "info" | "error">;
+  logger?: StructuredLogger | LegacyLoggerSink;
+  logWriter?: (line: string, severity: LogSeverityText) => void;
+  metrics?: MetricsRegistry;
 }
 
 /**
@@ -192,124 +210,270 @@ function readRequestBody(req: http.IncomingMessage): Promise<string> {
   });
 }
 
+export function classifySlashCommand(rawText: string): SlashCommandLabel {
+  const tokens = rawText.trim().split(/\s+/).filter(Boolean);
+  const cmd = (tokens[0] ?? "help").toLowerCase();
+  if (cmd === "help" || cmd === "-h" || cmd === "--help") return "help";
+  if (cmd === "cve" || /^cve-\d{4}-\d{4,}$/i.test(cmd)) return "cve";
+  if (cmd === "digest") return "digest";
+  if (cmd === "actions") return "actions";
+  if (cmd === "posture") return "posture";
+  return "unknown";
+}
+
+function resolveBotLogger(opts: SlackBotServerOptions, redactSecrets: string[]): StructuredLogger {
+  if (opts.logger instanceof StructuredLogger) {
+    return opts.logger.child({
+      component: "slack-bot",
+      runtimeRole: "bot",
+      redactSecrets,
+    });
+  }
+  const writer =
+    opts.logWriter ??
+    (opts.logger
+      ? (line: string, severity: LogSeverityText) => {
+          if (severity === "ERROR" || severity === "WARN") {
+            opts.logger!.error(line);
+          } else {
+            opts.logger!.info(line);
+          }
+        }
+      : undefined);
+  return new StructuredLogger({
+    component: "slack-bot",
+    runtimeRole: "bot",
+    writer,
+    redactSecrets,
+  });
+}
+
+function statusClassFor(statusCode: number): StatusClassLabel {
+  if (statusCode >= 500) return "5xx";
+  if (statusCode >= 400) return "4xx";
+  return "2xx";
+}
+
+function singleHeader(value: string | string[] | undefined): string | undefined {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value) && value.length > 0) return value[0];
+  return undefined;
+}
+
 export function createSlackBotServer(opts: SlackBotServerOptions): http.Server {
   const fetchFn = opts.fetchFn ?? fetch;
   const config = opts.config ?? { accountNames: {} };
-  const log = opts.logger ?? console;
+  const redactSecrets = [opts.signingSecret, ...opts.client.getRedactSecrets()].filter(Boolean);
+  const log = resolveBotLogger(opts, redactSecrets);
+  const metrics = opts.metrics ?? opts.client.getMetricsRegistry();
 
   return http.createServer(async (req, res) => {
+    const reqStart = performance.now();
     const urlPath = (req.url ?? "/").split("?")[0];
+    const traceCtx = startRootTraceContext({
+      traceparent: singleHeader(req.headers["traceparent"]),
+      tracestate: singleHeader(req.headers["tracestate"]),
+    });
 
-    if (req.method === "GET" && urlPath === "/healthz") {
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
+    const respondJson = (
+      route: BotRouteLabel,
+      statusCode: number,
+      outcome: BotOutcomeLabel,
+      payload: unknown,
+    ): void => {
+      metrics.observeBotRequest(
+        route,
+        statusClassFor(statusCode),
+        outcome,
+        (performance.now() - reqStart) / 1000,
+      );
+      res.writeHead(statusCode, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(payload));
+    };
 
-    if (req.method === "GET" && urlPath === "/readyz") {
-      if (!opts.client.isConfigured()) {
-        res.writeHead(503, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "eshu_not_configured" }));
+    await runWithTraceContext(traceCtx, async () => {
+      if (req.method === "GET" && urlPath === "/healthz") {
+        respondJson("healthz", 200, "accepted", { ok: true });
         return;
       }
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true }));
-      return;
-    }
 
-    if (req.method !== "POST" || urlPath !== "/slack/commands") {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "not_found" }));
-      return;
-    }
+      if (req.method === "GET" && urlPath === "/readyz") {
+        if (!opts.client.isConfigured()) {
+          respondJson("readyz", 503, "failed", { ok: false, error: "eshu_not_configured" });
+          return;
+        }
+        respondJson("readyz", 200, "accepted", { ok: true });
+        return;
+      }
 
-    let rawBody = "";
-    try {
-      rawBody = await readRequestBody(req);
-    } catch {
-      res.writeHead(413, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "payload_too_large" }));
-      return;
-    }
+      if (req.method === "GET" && urlPath === "/metrics") {
+        const body = metrics.renderText();
+        metrics.observeBotRequest("metrics", "2xx", "accepted", (performance.now() - reqStart) / 1000);
+        res.writeHead(200, { "Content-Type": PROMETHEUS_CONTENT_TYPE });
+        res.end(body);
+        return;
+      }
 
-    const valid = verifySlackSignature({
-      signingSecret: opts.signingSecret,
-      timestampHeader:
-        typeof req.headers["x-slack-request-timestamp"] === "string"
-          ? req.headers["x-slack-request-timestamp"]
-          : undefined,
-      signatureHeader:
-        typeof req.headers["x-slack-signature"] === "string"
-          ? req.headers["x-slack-signature"]
-          : undefined,
-      rawBody,
-    });
-    if (!valid) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "invalid_signature" }));
-      return;
-    }
+      if (req.method !== "POST" || urlPath !== "/slack/commands") {
+        respondJson("other", 404, "rejected", { error: "not_found" });
+        return;
+      }
 
-    const form = new URLSearchParams(rawBody);
-    const text = (form.get("text") ?? "").trim();
-    const responseUrl = (form.get("response_url") ?? "").trim();
-
-    // Immediate ack (< 3s Slack requirement)
-    const isHelp = !text || /^help$/i.test(text);
-    if (isHelp || !responseUrl) {
+      let rawBody = "";
       try {
-        const reply = await executeSlashCommand(text, opts.client, config);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ response_type: "ephemeral", ...reply }));
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        log.error(`Sync slash command "${text}" failed: ${msg}`);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
+        rawBody = await readRequestBody(req);
+      } catch {
+        log.warn("Slack request rejected: payload too large", {
+          event_name: "slack.request.rejected",
+          reason: "payload_too_large",
+        });
+        respondJson("slack_commands", 413, "rejected", { error: "payload_too_large" });
+        return;
+      }
+
+      const valid = verifySlackSignature({
+        signingSecret: opts.signingSecret,
+        timestampHeader: singleHeader(req.headers["x-slack-request-timestamp"]),
+        signatureHeader: singleHeader(req.headers["x-slack-signature"]),
+        rawBody,
+      });
+      if (!valid) {
+        log.warn("Slack request rejected: invalid signature", {
+          event_name: "slack.request.rejected",
+          reason: "invalid_signature",
+        });
+        respondJson("slack_commands", 401, "rejected", { error: "invalid_signature" });
+        return;
+      }
+
+      const form = new URLSearchParams(rawBody);
+      const text = (form.get("text") ?? "").trim();
+      const responseUrl = (form.get("response_url") ?? "").trim();
+      const command = classifySlashCommand(text);
+
+      // Immediate ack (< 3s Slack requirement)
+      const isHelp = !text || /^help$/i.test(text);
+      if (isHelp || !responseUrl) {
+        const cmdStart = performance.now();
+        try {
+          const reply = await executeSlashCommand(text, opts.client, config);
+          const durationSec = (performance.now() - cmdStart) / 1000;
+          metrics.observeSlashCommand(command, "sync", "succeeded", durationSec);
+          log.info("Slack slash command completed", {
+            event_name: "slack.command.completed",
+            command,
+            delivery_mode: "sync",
+            duration_ms: Math.round(durationSec * 1000),
+          });
+          respondJson("slack_commands", 200, "accepted", { response_type: "ephemeral", ...reply });
+        } catch (err) {
+          const durationSec = (performance.now() - cmdStart) / 1000;
+          const { errorClass, httpStatus } = classifyError(err);
+          metrics.observeSlashCommand(command, "sync", "failed", durationSec);
+          log.error("Slack slash command execution failed", {
+            event_name: "slack.command.failed",
+            command,
+            delivery_mode: "sync",
+            duration_ms: Math.round(durationSec * 1000),
+            error_class: errorClass,
+            ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
+          });
+          const msg = redactSensitiveText(
+            err instanceof Error ? err.message : String(err),
+            redactSecrets,
+          );
+          respondJson("slack_commands", 200, "failed", {
             response_type: "ephemeral",
             text: `Eshu query failed: ${msg}`,
-          }),
-        );
+          });
+        }
+        return;
       }
-      return;
-    }
 
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({
+      respondJson("slack_commands", 200, "accepted", {
         response_type: "ephemeral",
         text: `Querying Eshu for \`${text}\`…`,
-      }),
-    );
-
-    // Run Eshu query asynchronously and post full Block Kit response to Slack response_url
-    executeSlashCommand(text, opts.client, config)
-      .then(async (payload) => {
-        const postRes = await fetchFn(responseUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ response_type: "in_channel", ...payload }),
-        });
-        if (!postRes.ok) {
-          log.error(`Slack response_url returned HTTP ${postRes.status}`);
-        }
-      })
-      .catch(async (err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        log.error(`Slash command "${text}" failed: ${msg}`);
-        try {
-          await fetchFn(responseUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              response_type: "ephemeral",
-              text: `Eshu query failed: ${msg}`,
-            }),
-          });
-        } catch {
-          // ignore secondary error
-        }
       });
+
+      // Run Eshu query asynchronously and post full Block Kit response to Slack response_url
+      const asyncStart = performance.now();
+      executeSlashCommand(text, opts.client, config)
+        .then(async (payload) => {
+          let postRes: Response;
+          try {
+            postRes = await fetchFn(responseUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ response_type: "in_channel", ...payload }),
+            });
+          } catch (callbackErr) {
+            const durationSec = (performance.now() - asyncStart) / 1000;
+            const cbClass = classifyError(callbackErr);
+            metrics.observeSlashCommand(command, "async", "callback_failed", durationSec);
+            log.error("Slack response_url callback failed", {
+              event_name: "slack.callback.failed",
+              command,
+              delivery_mode: "async",
+              duration_ms: Math.round(durationSec * 1000),
+              error_class: cbClass.errorClass,
+            });
+            return;
+          }
+          const durationSec = (performance.now() - asyncStart) / 1000;
+          if (!postRes.ok) {
+            metrics.observeSlashCommand(command, "async", "callback_failed", durationSec);
+            log.error("Slack response_url callback returned non-2xx status", {
+              event_name: "slack.callback.failed",
+              command,
+              delivery_mode: "async",
+              http_status: postRes.status,
+              duration_ms: Math.round(durationSec * 1000),
+            });
+            return;
+          }
+          metrics.observeSlashCommand(command, "async", "succeeded", durationSec);
+          log.info("Slack slash command completed", {
+            event_name: "slack.command.completed",
+            command,
+            delivery_mode: "async",
+            duration_ms: Math.round(durationSec * 1000),
+          });
+        })
+        .catch(async (err) => {
+          const durationSec = (performance.now() - asyncStart) / 1000;
+          const { errorClass, httpStatus } = classifyError(err);
+          metrics.observeSlashCommand(command, "async", "failed", durationSec);
+          log.error("Slack slash command execution failed", {
+            event_name: "slack.command.failed",
+            command,
+            delivery_mode: "async",
+            duration_ms: Math.round(durationSec * 1000),
+            error_class: errorClass,
+            ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
+          });
+          const msg = redactSensitiveText(
+            err instanceof Error ? err.message : String(err),
+            redactSecrets,
+          );
+          try {
+            await fetchFn(responseUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                response_type: "ephemeral",
+                text: `Eshu query failed: ${msg}`,
+              }),
+            });
+          } catch (callbackErr) {
+            const cbClass = classifyError(callbackErr);
+            log.warn("Failed to deliver Slack error callback", {
+              event_name: "slack.callback.failed",
+              command,
+              delivery_mode: "async",
+              error_class: cbClass.errorClass,
+            });
+          }
+        });
+    });
   });
 }

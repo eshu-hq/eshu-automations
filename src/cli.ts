@@ -23,6 +23,13 @@ import {
   type SlackMessagePayload,
 } from "./sinks/slack.js";
 import { postJsonWebhook } from "./sinks/webhook.js";
+import {
+  classifyError,
+  MetricsRegistry,
+  runWithTraceContext,
+  startRootTraceContext,
+  StructuredLogger,
+} from "./telemetry/index.js";
 
 export interface CliIo {
   stdout: (s: string) => void;
@@ -117,6 +124,7 @@ with HMAC-SHA256 signature verification and async response_url delivery.
 
 Endpoints:
   POST /slack/commands        Slack slash-command receiver (HMAC-SHA256 verified)
+  GET  /metrics               Prometheus metrics exposition (text/plain; version=0.0.4)
   GET  /healthz               Liveness probe (200 when process is up)
   GET  /readyz                Readiness probe (200 when Eshu client is configured, 503 otherwise)
 
@@ -653,7 +661,21 @@ async function handleBot(argv: string[], io: CliIo): Promise<number> {
     return 2;
   }
 
-  const client = new EshuClient({ baseUrl: eshuUrl, mcpUrl: eshuMcpUrl, token: eshuToken, timeoutMs });
+  const metrics = new MetricsRegistry({ runtimeRole: "bot" });
+  const logger = new StructuredLogger({
+    component: "slack-bot",
+    runtimeRole: "bot",
+    redactSecrets: [signingSecret, eshuToken],
+  });
+
+  const client = new EshuClient({
+    baseUrl: eshuUrl,
+    mcpUrl: eshuMcpUrl,
+    token: eshuToken,
+    timeoutMs,
+    metrics,
+    logger,
+  });
   if (!client.isConfigured()) {
     io.stderr("Error: ESHU_URL is not configured.\n");
     return 2;
@@ -669,16 +691,31 @@ async function handleBot(argv: string[], io: CliIo): Promise<number> {
     orgLabel,
   };
 
-  const server = createSlackBotServer({ client, signingSecret, config, port, host });
+  const server = createSlackBotServer({
+    client,
+    signingSecret,
+    config,
+    port,
+    host,
+    logger,
+    metrics,
+  });
   await new Promise<void>((resolve) => {
     server.listen(port, host, () => {
-      io.stdout(`Eshu Slack bot listening on http://${host}:${port} (/slack/commands, /healthz)\n`);
+      logger.info("Eshu Slack bot server listening", {
+        event_name: "slack.server.started",
+        host,
+        port,
+      });
       resolve();
     });
   });
 
   await new Promise<void>((resolve) => {
     const shutdown = () => {
+      logger.info("Eshu Slack bot server shutting down", {
+        event_name: "slack.server.stopping",
+      });
       server.close(() => resolve());
     };
     process.once("SIGINT", shutdown);
@@ -694,7 +731,7 @@ export async function run(argv: string[], io: CliIo = DEFAULT_IO): Promise<numbe
     return 0;
   }
   if (domain === "security") {
-    return handleSecurity(rest, io);
+    return runWithTraceContext(startRootTraceContext(), () => handleSecurity(rest, io));
   }
   if (domain === "bot") {
     return handleBot(rest, io);
@@ -707,7 +744,24 @@ if (require.main === module) {
   run(process.argv.slice(2))
     .then((code) => process.exit(code))
     .catch((err) => {
-      process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+      const cliLogger = new StructuredLogger({
+        component: "cli",
+        runtimeRole: "cli",
+        redactSecrets: [
+          process.env.ESHU_API_TOKEN,
+          process.env.ESHU_TOKEN,
+          process.env.SLACK_SIGNING_SECRET,
+          process.env.SLACK_BOT_TOKEN,
+          process.env.SLACK_WEBHOOK_URL,
+          process.env.ESHU_WEBHOOK_TOKEN,
+        ],
+      });
+      const { errorClass, httpStatus } = classifyError(err);
+      cliLogger.error("CLI invocation failed", {
+        event_name: "cli.invocation.failed",
+        error_class: errorClass,
+        ...(httpStatus !== undefined ? { http_status: httpStatus } : {}),
+      });
       process.exit(1);
     });
 }
