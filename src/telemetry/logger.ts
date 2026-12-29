@@ -48,8 +48,38 @@ export interface StructuredLoggerOptions {
   redactSecrets?: ReadonlyArray<string | null | undefined>;
 }
 
-const FORBIDDEN_KEY_PATTERN =
-  /(?:^|[_-])(?:raw_?text|command_?text|user_?text|slash_?text|text|raw_?body|payload|token|api_?key|secret|password|passwd|credential|authorization|auth_?header|signature|cookie|response_?url|webhook_?url)(?:$|[_-])/i;
+const FORBIDDEN_KEY_TOKENS = new Set([
+  "text",
+  "payload",
+  "token",
+  "secret",
+  "password",
+  "passwd",
+  "credential",
+  "credentials",
+  "authorization",
+  "signature",
+  "cookie",
+  "cookies",
+]);
+
+const FORBIDDEN_KEY_STEMS_PATTERN =
+  /(?:rawtext|commandtext|usertext|slashtext|rawbody|payload|token|apikey|secret|password|passwd|credential|authorization|authheader|signature|cookie|responseurl|webhookurl)/;
+
+export function isForbiddenLogKey(key: string): boolean {
+  const split = key
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+    .toLowerCase();
+  const tokens = split.split(/[^a-z0-9]+/).filter(Boolean);
+  for (const token of tokens) {
+    if (FORBIDDEN_KEY_TOKENS.has(token)) {
+      return true;
+    }
+  }
+  const compact = tokens.join("");
+  return FORBIDDEN_KEY_STEMS_PATTERN.test(compact);
+}
 
 const SECRET_VALUE_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> = [
   { pattern: /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, replacement: "Bearer [REDACTED]" },
@@ -130,7 +160,7 @@ function sanitizeAttributeValue(
   if (typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (FORBIDDEN_KEY_PATTERN.test(k)) {
+      if (isForbiddenLogKey(k)) {
         out[k] = "[REDACTED]";
         continue;
       }
@@ -271,7 +301,7 @@ export class StructuredLogger {
     if (attrs) {
       for (const [key, value] of Object.entries(attrs)) {
         if (RESERVED_TOP_LEVEL_KEYS.has(key)) continue;
-        if (FORBIDDEN_KEY_PATTERN.test(key)) continue;
+        if (isForbiddenLogKey(key)) continue;
         const sanitized = sanitizeAttributeValue(value, this.redactSecrets);
         if (sanitized !== undefined) {
           record[key] = sanitized;

@@ -125,11 +125,17 @@ describe("StructuredLogger canonical JSON schema and redaction", () => {
         event_name: "test.redaction",
         raw_text: canaryCommandText,
         text: canaryCommandText,
+        myText: canaryCommandText,
+        myToken: canaryToken,
+        mySecretValue: canarySigningSecret,
         authorization: `Bearer ${canaryToken}`,
         signing_secret: canarySigningSecret,
         response_url: canaryResponseUrl,
         nested: {
           token: canaryToken,
+          myToken: canaryToken,
+          myText: canaryCommandText,
+          mySecretValue: canarySigningSecret,
           command_text: canaryCommandText,
           safe_key: "safe-value",
         },
@@ -162,11 +168,17 @@ describe("StructuredLogger canonical JSON schema and redaction", () => {
     const parsed = parseJsonLines(rawLines)[0];
     assert.equal(parsed.raw_text, undefined);
     assert.equal(parsed.text, undefined);
+    assert.equal(parsed.myText, undefined);
+    assert.equal(parsed.myToken, undefined);
+    assert.equal(parsed.mySecretValue, undefined);
     assert.equal(parsed.authorization, undefined);
     assert.equal(parsed.signing_secret, undefined);
     assert.equal(parsed.response_url, undefined);
     assert.deepEqual(parsed.nested, {
       token: "[REDACTED]",
+      myToken: "[REDACTED]",
+      myText: "[REDACTED]",
+      mySecretValue: "[REDACTED]",
       command_text: "[REDACTED]",
       safe_key: "safe-value",
     });
