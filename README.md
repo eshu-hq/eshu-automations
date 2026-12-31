@@ -57,13 +57,17 @@ src/
 
 ## Quickstart
 
-Requires Node.js 22+.
+Requires Node.js 22+ (for local builds) or Docker (for prebuilt GHCR images).
+
+Build and test locally:
 
 ```bash
-npm install
+npm ci
 npm run build
 npm test
 ```
+
+All commands below use the locally built CLI (`node dist/src/cli.js`). To run via the published container image instead, replace `node dist/src/cli.js` with `docker run --rm -e ESHU_URL -e ESHU_API_TOKEN ghcr.io/eshu-hq/eshu-automations:v0.1.0` (passing any extra env vars with `-e` and mounting state files with `-v`).
 
 ### 1. Daily Vulnerability Digest
 
@@ -75,14 +79,20 @@ export ESHU_API_TOKEN="<read-only-scoped-token>"
 export ESHU_ACCOUNT_MAP_JSON='{"111122223333":"prod","444455556666":"staging"}'
 
 # Preview Slack Block Kit JSON without posting
-npx eshu-automations security digest --window-hours 24 --dry-run --slack-payload
+node dist/src/cli.js security digest --window-hours 24 --dry-run --slack-payload
+
+# Or run the same preview via Docker
+docker run --rm \
+  -e ESHU_URL -e ESHU_API_TOKEN -e ESHU_ACCOUNT_MAP_JSON \
+  ghcr.io/eshu-hq/eshu-automations:v0.1.0 \
+  security digest --window-hours 24 --dry-run --slack-payload
 
 # Deliver to Slack Incoming Webhook (or use --slack-bot-token + --slack-channel)
 export SLACK_WEBHOOK_URL="https://hooks.slack.com/services/..."
-npx eshu-automations security digest --window-hours 24 --state-file ./state.json
+node dist/src/cli.js security digest --window-hours 24 --state-file ./state.json
 
 # Or deliver structured JSON to any downstream tool (n8n, Zapier, Teams, custom receiver)
-npx eshu-automations security digest --webhook-url https://hooks.example.com/eshu
+node dist/src/cli.js security digest --webhook-url https://hooks.example.com/eshu
 ```
 
 ### 2. Eshu-Native Exposure Watcher (Recommended — Zero External RSS)
@@ -91,13 +101,13 @@ Polls Eshu directly on a schedule (for example, every 1–2 hours) for net-new C
 
 ```bash
 # Seed baseline state on first rollout without posting historical findings
-npx eshu-automations security watch \
+node dist/src/cli.js security watch \
   --window-hours 24 \
   --state-file ./watch-state.json \
   --seed-state
 
 # Run on a schedule (alerts Slack ONLY on net-new exposures)
-npx eshu-automations security watch \
+node dist/src/cli.js security watch \
   --window-hours 24 \
   --state-file ./watch-state.json
 ```
@@ -107,7 +117,7 @@ npx eshu-automations security watch \
 If you also follow a custom vendor RSS, Atom, or JSON security feed outside Eshu's built-in NVD, OSV, GHSA, and KEV collectors, `filter-feed` checks every mentioned CVE against Eshu (`GET /api/v0/security/cve/{cve_id}/correlation`), drops bulletins with zero impact, and alerts only when your repositories, images, or cloud resources are affected:
 
 ```bash
-npx eshu-automations security filter-feed \
+node dist/src/cli.js security filter-feed \
   --feed-url https://advisories.example.com/security.rss \
   --state-file ./state.json
 ```
@@ -117,7 +127,7 @@ npx eshu-automations security filter-feed \
 Checks a single CVE across code, container images, cloud findings, and toxic hosts:
 
 ```bash
-npx eshu-automations security correlate CVE-2026-111497 --json
+node dist/src/cli.js security correlate CVE-2026-111497 --json
 ```
 
 ### 5. Interactive Slack Bot (`/eshu`)
@@ -129,7 +139,13 @@ export ESHU_URL="https://eshu.example.com"
 export ESHU_API_TOKEN="<read-only-scoped-token>"
 export SLACK_SIGNING_SECRET="<slack-app-signing-secret>"
 
-npx eshu-automations bot slack --port 3000
+node dist/src/cli.js bot slack --port 3000
+
+# Or run the Slack bot server in Docker
+docker run --rm -p 3000:3000 \
+  -e ESHU_URL -e ESHU_API_TOKEN -e SLACK_SIGNING_SECRET \
+  ghcr.io/eshu-hq/eshu-automations:v0.1.0 \
+  bot slack --port 3000
 ```
 
 Supported slash commands in Slack:
