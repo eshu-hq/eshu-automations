@@ -107,8 +107,8 @@ describe("filterBulletinFeed", () => {
     fs.writeFileSync(
       feedPath,
       `<rss><channel>
-        <item><title>Irrelevant (CVE-2026-10001)</title><guid>B-1</guid><description>CVE-2026-10001</description></item>
-        <item><title>Impacting (CVE-2026-20002)</title><guid>B-2</guid><link>https://example.com/b2</link><description>CVE-2026-20002</description></item>
+        <item><title>Irrelevant (CVE-2026-10001)</title><guid>BULLETIN-1</guid><description>CVE-2026-10001</description></item>
+        <item><title>Impacting (CVE-2026-20002)</title><guid>BULLETIN-2</guid><link>https://example.com/b2</link><description>CVE-2026-20002</description></item>
       </channel></rss>`,
       "utf8",
     );
@@ -186,7 +186,7 @@ describe("filterBulletinFeed", () => {
     });
     assert.equal(first.dropped_irrelevant, 1);
     assert.equal(first.matched.length, 1);
-    assert.equal(first.matched[0].bulletin.id, "B-2");
+    assert.equal(first.matched[0].bulletin.id, "BULLETIN-2");
 
     const batch = formatFilterFeedSlackBatch(first, config);
     assert.equal(batch.length, 1);
