@@ -10,6 +10,12 @@ permissions:
   contents: read
 
 jobs:
+  public-hygiene:
+    name: Public-surface hygiene
+    permissions:
+      contents: read
+    uses: eshu-hq/.github/.github/workflows/public-hygiene.yml@343f038577d14aee2ea588ee4b85827cc0467a9c
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -36,7 +42,7 @@ jobs:
         run: docker run --rm eshu-automations:ci-test --help
 
   publish-image:
-    needs: test
+    needs: [test, public-hygiene]
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     permissions:
       contents: read

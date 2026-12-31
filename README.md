@@ -63,6 +63,7 @@ Build and test locally:
 
 ```bash
 npm ci
+npm run typecheck
 npm run build
 npm test
 ```
