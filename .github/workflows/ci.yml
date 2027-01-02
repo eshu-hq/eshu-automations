@@ -14,7 +14,7 @@ jobs:
     name: Public-surface hygiene
     permissions:
       contents: read
-    uses: eshu-hq/.github/.github/workflows/public-hygiene.yml@343f038577d14aee2ea588ee4b85827cc0467a9c
+    uses: eshu-hq/.github/.github/workflows/public-hygiene.yml@a386ee132ef64a8ee2f46f2043c5886237ee68d8
 
   test:
     runs-on: ubuntu-latest
