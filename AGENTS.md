@@ -44,3 +44,17 @@ docker run --rm eshu-automations:ci-test --help
 - **W3C trace propagation:** every outbound `EshuClient` REST and MCP request must carry a valid `traceparent` header (and `tracestate` when present). Do not forward internal `traceparent` headers to third-party Slack callbacks.
 - **Pinned GitHub Actions:** pin every third-party `uses:` in `.github/workflows/*.yml` to an immutable 40-hex commit SHA with a `# vX.Y.Z` comment.
 - **Telemetry docs parity:** update [`docs/reference/telemetry.md`](docs/reference/telemetry.md) whenever metrics, log fields, redaction rules, trace behavior, or observability env vars change.
+
+## Shared Dependencies & Anti-Duplication (eshu-sdk & eshu-parser)
+
+- **Current shared contracts:** TypeScript/Node.js repo (no `go.mod`); currently maintains hand-written TypeScript envelope and DTO mirrors (`EshuTruthMeta`, `EshuApiEnvelope<T>`) in `src/eshu-client.ts` with no pinned schema version, generated types, or automated contract check yet.
+- **Align with canonical upstream contracts — never invent incompatible shapes:** treat `eshu-sdk/wirecontract` JSON Schemas and `eshu-mcp` `contracts/tool-registry/v1` as the upstream reference for REST/MCP envelopes and tool shapes; any future Go utilities in this repo follow the `eshu-sdk/*` lookup matrix (import only as needed — never add unused deps, never reinvent):
+  - OpenTelemetry, Prometheus, W3C trace propagation, canonical stderr JSON logs (sanitized OTEL SDK errors): `github.com/eshu-hq/eshu-sdk/otel` (`BootstrapService`, `BootstrapCollector`)
+  - Collector stdio protocol, `cli`, `result`, paging, streaming, scope cursors, SSRF HTTP transport, URL/value redaction, conformance: `github.com/eshu-hq/eshu-sdk/collector` (and `eshu-sdk/collectorpack` for declarative HTTP packs)
+  - Typed fact payloads, JSON Schemas, `StableID`, `docfacts`, fixtures: `github.com/eshu-hq/eshu-sdk/factschema`
+  - Shared runtime/auth, truth, scope, query contracts, telemetry constants, `redact`, `exactdeadcode`: `github.com/eshu-hq/eshu-sdk/runtimecontract`
+  - `{data, truth, error}` wire envelopes, `httpwire.EnvelopeMIME`, `resultshape`, `codegraph` DTOs: `github.com/eshu-hq/eshu-sdk/wirecontract` (never deprecated `eshu-sdk/apicontract`)
+  - Pure-Go analysis engines (`cfg`, `taint`, `summary`, `valueflow`), fingerprints, TOML/manifest/Terraform classifiers & provider schemas: `github.com/eshu-hq/eshu-sdk/parsercontract`, `github.com/eshu-hq/eshu-sdk/terraformschema`
+  - Full tree-sitter/HCL/IaC/Dockerfile/lockfile/SCIP parsing (requires CGO): `github.com/eshu-hq/eshu-parser`
+  - Rule packs, extension registry index, alpha reducer plugins, `workflow.v1` protocol, local SQLite MCP stdio: `eshu-sdk/rulepack`, `eshu-sdk/registry`, `eshu-sdk/reducer`, `eshu-sdk/workflowv1`, `github.com/eshu-hq/eshu-mcp/localmcp`
+- **Repo boundaries:** Pure TypeScript/Node.js runtime today (no Go module or Go AST boundary test); keep `src/eshu-client.ts` aligned with upstream `eshu-sdk/wirecontract` and `eshu-mcp` shapes rather than adding ad-hoc envelope fields.
